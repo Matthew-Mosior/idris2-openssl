@@ -1,0 +1,5 @@
+[custom.all.openssl]
+type = "local"
+path = "."
+ipkg = "openssl.ipkg"
+test = "test/test.ipkg"

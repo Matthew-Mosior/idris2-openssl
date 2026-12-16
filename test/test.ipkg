@@ -1,0 +1,8 @@
+package openssl-test
+version    = 0.1.0
+sourcedir  = "src"
+depends    = base
+           , openssl
+main       = Main
+executable = openssl-test
+postbuild = "make -C ../support test-install"

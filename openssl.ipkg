@@ -1,0 +1,21 @@
+package openssl
+authors    = "Matthew Mosior"
+brief      = "Idris2 bindings to OpenSSL"
+license    = "BSD-3-Clause"
+version    = 0.1.0
+sourcedir  = "src"
+depends    = base
+           , cptr
+           , ref1
+modules    = Crypto.OpenSSL
+           , Crypto.OpenSSL.Memory
+           , Crypto.OpenSSL.Random
+           , System.OpenSSL
+           , System.OpenSSL.Capabilities
+           , System.OpenSSL.Context
+           , System.OpenSSL.Internal.Resource
+           , System.OpenSSL.Error
+           , System.OpenSSL.Prim
+           , System.OpenSSL.Provider
+prebuild   = "make -C support"
+preinstall = "make -C support install"

@@ -1,0 +1,23 @@
+#ifndef OPENSSL_IDRIS_H
+#define OPENSSL_IDRIS_H
+#include <stdint.h>
+/* Status: zero succeeds; 1 is invalid input; 2 is an unreported failure;
+ * other failures encode the OpenSSL error code plus 3. */
+uint64_t idris_openssl_init(void);
+uint32_t idris_openssl_abi(void);
+const char *idris_openssl_version(void);
+uint64_t idris_openssl_random(void *, uint64_t, int);
+uint64_t idris_openssl_cleanse(void *, uint64_t);
+int idris_openssl_equal(const void *, const void *, uint64_t);
+uint64_t idris_openssl_provider(const char *);
+const char *idris_openssl_error_name(uint64_t);
+/* Allocation results own only their wrapper, not the returned value. */
+void *idris_openssl_context_new(void);
+void idris_openssl_context_free(void *);
+void *idris_openssl_provider_load(void *, const char *);
+uint64_t idris_openssl_provider_unload(void *);
+uint64_t idris_openssl_result_status(const void *);
+void *idris_openssl_result_value(const void *);
+void idris_openssl_result_free(void *);
+uint64_t idris_openssl_random_in(void *, void *, uint64_t, int);
+#endif
