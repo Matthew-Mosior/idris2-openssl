@@ -1,5 +1,6 @@
 module System.OpenSSL.Capabilities
 
+import Data.Linear.Ref1
 import System.OpenSSL.Prim
 import System.OpenSSL.Error
 
@@ -8,7 +9,7 @@ import System.OpenSSL.Error
 ||| Initializes OpenSSL using its default initialization settings.
 export
 initialize : IO (Either OpenSSLError ())
-initialize = map fromStatus (primIO prim__init)
+initialize = runIO (statusResult prim__initResult)
 
 ||| Returns the version of the native OpenSSL library in use.
 export

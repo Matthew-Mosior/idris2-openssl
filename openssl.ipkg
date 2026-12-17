@@ -7,14 +7,17 @@ sourcedir  = "src"
 depends    = base
            , cptr
            , ref1
+           , elin
 modules    = Crypto.OpenSSL
            , Crypto.OpenSSL.Memory
            , Crypto.OpenSSL.Random
+           , Crypto.OpenSSL.Secret
            , System.OpenSSL
            , System.OpenSSL.Capabilities
            , System.OpenSSL.Context
            , System.OpenSSL.Internal.Resource
            , System.OpenSSL.Error
+           , System.OpenSSL.Scope
            , System.OpenSSL.Prim
            , System.OpenSSL.Provider
 prebuild   = "make -C support"

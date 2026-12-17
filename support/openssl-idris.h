@@ -2,7 +2,8 @@
 #define OPENSSL_IDRIS_H
 #include <stdint.h>
 /* Status: zero succeeds; 1 is invalid input; 2 is an unreported failure;
- * other failures encode the OpenSSL error code plus 3. */
+ * 3 indicates incomplete secure heap protection; other failures encode
+ * the OpenSSL error code plus 3. */
 uint64_t idris_openssl_init(void);
 uint32_t idris_openssl_abi(void);
 const char *idris_openssl_version(void);
@@ -20,4 +21,21 @@ uint64_t idris_openssl_result_status(const void *);
 void *idris_openssl_result_value(const void *);
 void idris_openssl_result_free(void *);
 uint64_t idris_openssl_random_in(void *, void *, uint64_t, int);
+uint64_t idris_openssl_result_count(const void *);
+uint64_t idris_openssl_result_code(const void *, uint64_t);
+const char *idris_openssl_result_file(const void *, uint64_t);
+int idris_openssl_result_line(const void *, uint64_t);
+const char *idris_openssl_result_function(const void *, uint64_t);
+const char *idris_openssl_result_data(const void *, uint64_t);
+int idris_openssl_result_flags(const void *, uint64_t);
+int idris_openssl_result_incomplete(const void *);
+void *idris_openssl_init_result(void);
+void *idris_openssl_random_result(void *, void *, uint64_t, int, int);
+void *idris_openssl_unload_result(void *);
+void *idris_openssl_probe_result(const char *);
+void *idris_openssl_secure_init(uint64_t, uint64_t);
+void *idris_openssl_secret_new(uint64_t, int);
+void idris_openssl_secret_free(void *, uint64_t);
+void *idris_openssl_random_default_result(void *, uint64_t, int);
+uint64_t idris_openssl_secret_copy(void *, const void *, uint64_t);
 #endif

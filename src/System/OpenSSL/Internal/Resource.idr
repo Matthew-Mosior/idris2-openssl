@@ -18,8 +18,8 @@ export
 acquire : PrimIO AnyPtr -> F1 World (Either OpenSSLError AnyPtr)
 acquire alloc t =
   let r # t := ffi alloc t
-      rc # t := ffi (prim__resultStatus r) t
-   in case fromStatus rc of
+      rc # t := resultStatus r t
+   in case rc of
         Left e => let () # t := ffi (prim__resultFree r) t
                    in Left e # t
         Right () => let p # t := ffi (prim__resultValue r) t
@@ -44,6 +44,29 @@ combine v (Right ()) = v
 combine (Right _) (Left e) = Left e
 combine (Left e) (Left c) = Left (CleanupFailure e c)
 
+||| Allocate a managed resource. Only a matching scope may release it.
+export
+acquireResource : PrimIO AnyPtr -> F1 World (Either OpenSSLError (Resource World))
+acquireResource alloc t =
+  let res # t := acquire alloc t
+   in case res of
+        Left e => Left e # t
+        Right p => let r # t := ref1 (Just p) t
+                    in Right (MkResource r) # t
+
+||| Invalidate all aliases before releasing the native allocation.
+||| Sequential only; repeated release is a no-op.
+export
+releaseResource : Resource World
+               -> (AnyPtr -> F1 World (Either OpenSSLError ()))
+               -> F1 World (Either OpenSSLError ())
+releaseResource (MkResource r) release t =
+  let v # t := read1 r t
+   in case v of
+        Nothing => Right () # t
+        Just p => let () # t := write1 r Nothing t
+                   in release p t
+
 ||| Acquire, use, invalidate, and release a resource on normal returns,
 ||| including typed failures. Not an asynchronous exception bracket.
 export
@@ -52,12 +75,10 @@ withResource : PrimIO AnyPtr
             -> (Resource World -> F1 World (Either OpenSSLError a))
             -> F1 World (Either OpenSSLError a)
 withResource alloc release use t =
-  let res # t := acquire alloc t
+  let res # t := acquireResource alloc t
    in case res of
         Left e => Left e # t
-        Right p =>
-          let r # t := ref1 (Just p) t
-              v # t := use (MkResource r) t
-              () # t := write1 r Nothing t
-              c # t := release p t
+        Right r =>
+          let v # t := use r t
+              c # t := releaseResource r release t
            in combine v c # t

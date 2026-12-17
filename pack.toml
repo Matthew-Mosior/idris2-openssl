@@ -3,3 +3,8 @@ type = "local"
 path = "."
 ipkg = "openssl.ipkg"
 test = "test/test.ipkg"
+
+[custom.all.cptr]
+type = "local"
+path = "/Users/matthewmosior/Software/git/idris2-cptr"
+ipkg = "cptr.ipkg"

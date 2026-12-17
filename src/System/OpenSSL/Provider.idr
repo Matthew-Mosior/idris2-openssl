@@ -16,7 +16,7 @@ probeProvider : String -> IO (Either OpenSSLError ())
 probeProvider name =
   if name == "" || elem '\0' (unpack name)
      then pure (Left InvalidArgument)
-     else map fromStatus (primIO (prim__provider name))
+     else runIO (statusResult (prim__probeResult name))
 
 ||| Load a provider for the duration of a sequential computation.
 ||| The provider is released before returning, including on typed errors.
@@ -33,6 +33,4 @@ withProvider ctx name action t =
                                 release (\_ => action)) t
   where
     release : AnyPtr -> F1 World (Either OpenSSLError ())
-    release p t =
-      let rc # t := ffi (prim__providerUnload p) t
-       in fromStatus rc # t
+    release p = statusResult (prim__unloadResult p)

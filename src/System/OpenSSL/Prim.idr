@@ -83,3 +83,71 @@ prim__resultFree : AnyPtr -> PrimIO ()
 export
 %foreign "C:idris_openssl_random_in, openssl-idris"
 prim__randomIn : AnyPtr -> AnyPtr -> Bits64 -> Int -> PrimIO Bits64
+
+export
+%foreign "C:idris_openssl_result_count, openssl-idris"
+prim__resultCount : AnyPtr -> PrimIO Bits64
+
+export
+%foreign "C:idris_openssl_result_code, openssl-idris"
+prim__resultCode : AnyPtr -> Bits64 -> PrimIO Bits64
+
+export
+%foreign "C:idris_openssl_result_incomplete, openssl-idris"
+prim__resultIncomplete : AnyPtr -> PrimIO Int
+
+export
+%foreign "C:idris_openssl_init_result, openssl-idris"
+prim__initResult : PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_random_result, openssl-idris"
+prim__randomResult : AnyPtr -> AnyPtr -> Bits64 -> Int -> Int -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_unload_result, openssl-idris"
+prim__unloadResult : AnyPtr -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_probe_result, openssl-idris"
+prim__probeResult : String -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_secure_init, openssl-idris"
+prim__secureInit : Bits64 -> Bits64 -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_secret_new, openssl-idris"
+prim__secretNew : Bits64 -> Int -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_secret_free, openssl-idris"
+prim__secretFree : AnyPtr -> Bits64 -> PrimIO ()
+
+export
+%foreign "C:idris_openssl_random_default_result, openssl-idris"
+prim__randomDefaultResult : AnyPtr -> Bits64 -> Int -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_secret_copy, openssl-idris"
+prim__secretCopy : AnyPtr -> AnyPtr -> Bits64 -> PrimIO Bits64
+
+export
+%foreign "C:idris_openssl_result_file, openssl-idris"
+prim__resultFile : AnyPtr -> Bits64 -> PrimIO String
+
+export
+%foreign "C:idris_openssl_result_line, openssl-idris"
+prim__resultLine : AnyPtr -> Bits64 -> PrimIO Int
+
+export
+%foreign "C:idris_openssl_result_function, openssl-idris"
+prim__resultFunction : AnyPtr -> Bits64 -> PrimIO String
+
+export
+%foreign "C:idris_openssl_result_data, openssl-idris"
+prim__resultData : AnyPtr -> Bits64 -> PrimIO String
+
+export
+%foreign "C:idris_openssl_result_flags, openssl-idris"
+prim__resultFlags : AnyPtr -> Bits64 -> PrimIO Int

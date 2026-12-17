@@ -3,10 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <openssl/err.h>
+#include <openssl/crypto.h>
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 2);
+    assert(idris_openssl_abi() == 3);
     assert(idris_openssl_version());
     assert(idris_openssl_random(a, sizeof a, 0) == 0);
     assert(idris_openssl_random(b, sizeof b, 1) == 0);
@@ -59,6 +60,83 @@ int main(void) {
     assert(idris_openssl_result_status(NULL) == 2);
     idris_openssl_result_free(NULL);
     assert(idris_openssl_cleanse(a, sizeof a) == 0);
+    r = idris_openssl_probe_result("idris-nonexistent-provider");
+    assert(idris_openssl_result_status(r) > 2);
+    assert(idris_openssl_result_count(r) > 1);
+    assert(!idris_openssl_result_incomplete(r));
+    assert(idris_openssl_result_code(r, 0) == idris_openssl_result_status(r) - 3);
+    assert(idris_openssl_result_code(r, idris_openssl_result_count(r)) == 0);
+    assert(idris_openssl_result_file(r, 0));
+    assert(idris_openssl_result_function(r, 0));
+    assert(idris_openssl_result_data(r, 0));
+    assert(idris_openssl_result_line(r, 0) > 0);
+    assert(strlen(idris_openssl_result_file(r, 0)) > 0);
+    uint64_t first_code = idris_openssl_result_code(r, 0);
+    assert(idris_openssl_provider("default") == 0);
+    assert(idris_openssl_result_code(r, 0) == first_code);
+    assert(strlen(idris_openssl_result_file(r, 0)) > 0);
+    assert(ERR_peek_error() == 0);
+    idris_openssl_result_free(r);
+    /* RAND must fail with an explicit context containing only null. */
+    r = idris_openssl_context_new();
+    assert(idris_openssl_result_status(r) == 0);
+    ctx = idris_openssl_result_value(r);
+    idris_openssl_result_free(r);
+    r = idris_openssl_provider_load(ctx, "null");
+    assert(idris_openssl_result_status(r) == 0);
+    p = idris_openssl_result_value(r);
+    idris_openssl_result_free(r);
+    memset(a, 0xa5, sizeof a);
+    r = idris_openssl_random_result(ctx, a, sizeof a, 1, 1);
+    assert(idris_openssl_result_status(r) > 3);
+    assert(idris_openssl_result_count(r) > 0);
+    assert(memcmp(a, zero, sizeof a) == 0);
+    idris_openssl_result_free(r);
+    r = idris_openssl_unload_result(p);
+    assert(idris_openssl_result_status(r) == 0);
+    idris_openssl_result_free(r);
+    idris_openssl_context_free(ctx);
+    r = idris_openssl_secret_new(32, 1);
+    assert(idris_openssl_result_status(r) == 1);
+    idris_openssl_result_free(r);
+    r = idris_openssl_secret_new(32, 0);
+    assert(idris_openssl_result_status(r) == 0);
+    void *secret = idris_openssl_result_value(r);
+    idris_openssl_result_free(r);
+    assert(memcmp(secret, zero, 32) == 0);
+    assert(idris_openssl_secret_copy(secret, a, 32) == 0);
+    r = idris_openssl_random_default_result(secret, 32, 1);
+    assert(idris_openssl_result_status(r) == 0);
+    idris_openssl_result_free(r);
+    assert(idris_openssl_cleanse(secret, 32) == 0);
+    assert(memcmp(secret, zero, 32) == 0);
+    idris_openssl_secret_free(secret, 32);
+    r = idris_openssl_secure_init(65536, 32);
+    assert(idris_openssl_result_status(r) == 0 ||
+           idris_openssl_result_status(r) == 3);
+    assert(CRYPTO_secure_malloc_initialized());
+    idris_openssl_result_free(r);
+    r = idris_openssl_secret_new(32, 1);
+    assert(idris_openssl_result_status(r) == 0);
+    secret = idris_openssl_result_value(r);
+    idris_openssl_result_free(r);
+    assert(CRYPTO_secure_allocated(secret));
+    assert(memcmp(secret, zero, 32) == 0);
+    memset(secret, 0xa5, 32);
+    idris_openssl_secret_free(secret, 32);
+    assert(CRYPTO_secure_used() == 0);
+    r = idris_openssl_secret_new(32, 1);
+    assert(idris_openssl_result_status(r) == 0);
+    secret = idris_openssl_result_value(r);
+    idris_openssl_result_free(r);
+    assert(memcmp(secret, zero, 32) == 0);
+    idris_openssl_secret_free(secret, 32);
+    r = idris_openssl_secret_new(131072, 1);
+    assert(idris_openssl_result_status(r) != 0);
+    assert(!idris_openssl_result_value(r));
+    idris_openssl_result_free(r);
+    assert(CRYPTO_secure_used() == 0);
+    assert(CRYPTO_secure_malloc_done() == 1);
     puts("OpenSSL native tests passed");
     return 0;
 }
