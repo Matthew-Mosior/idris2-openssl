@@ -4,10 +4,226 @@
 #include <string.h>
 #include <openssl/err.h>
 #include <openssl/crypto.h>
+/* Known-answer tests and negative cases for the EVP shim. */
+static void phase2_ok(void *r) {
+    assert(r && idris_openssl_result_status(r) == 0);
+    idris_openssl_result_free(r);
+}
+static void phase2_fail(void *r) {
+    assert(r && idris_openssl_result_status(r) != 0);
+    idris_openssl_result_free(r);
+}
+static void *phase2_value(void *r) {
+    assert(r && idris_openssl_result_status(r) == 0);
+    void *p = idris_openssl_result_value(r);
+    assert(p);
+    idris_openssl_result_free(r);
+    return p;
+}
+static void phase2_hex(const unsigned char *p, size_t n, const char *hex) {
+    static const char digits[] = "0123456789abcdef";
+    assert(strlen(hex) == 2 * n);
+    for (size_t i = 0; i < n; ++i) {
+        assert(hex[2*i] == digits[p[i] >> 4]);
+        assert(hex[2*i+1] == digits[p[i] & 15]);
+    }
+}
+static void phase2_digest(void *ctx, const char *name, size_t n,
+                          const char *expected) {
+    unsigned char out[64];
+    assert(n <= sizeof out);
+    void *d = phase2_value(idris_openssl_digest_new(ctx, name));
+    phase2_ok(idris_openssl_digest_update(d, "a", 1));
+    phase2_ok(idris_openssl_digest_update(d, NULL, 0));
+    phase2_ok(idris_openssl_digest_update(d, "bc", 2));
+    phase2_ok(idris_openssl_digest_final(d, out, n));
+    phase2_hex(out, n, expected);
+    phase2_fail(idris_openssl_digest_update(d, "a", 1));
+    phase2_fail(idris_openssl_digest_final(d, out, n));
+    idris_openssl_digest_free(d);
+}
+static void phase2_mac(void *ctx, const char *name, const char *param,
+                       const unsigned char *key, size_t k,
+                       const void *msg, size_t m, size_t n,
+                       const char *expected) {
+    unsigned char out[64];
+    assert(n <= sizeof out);
+    void *d = phase2_value(idris_openssl_mac_new(ctx, name, param, key, k, n, NULL, 0));
+    phase2_ok(idris_openssl_mac_update(d, NULL, 0));
+    phase2_ok(idris_openssl_mac_update(d, msg, m));
+    phase2_ok(idris_openssl_mac_final(d, out, n));
+    phase2_hex(out, n, expected);
+    phase2_fail(idris_openssl_mac_final(d, out, n));
+    idris_openssl_mac_free(d);
+}
+static void phase2_aead(void *ctx, const char *name, size_t k,
+                        const char *ciphertext, const char *tagtext) {
+    unsigned char key[32] = {0}, nonce[12] = {0}, plain[16] = {0};
+    unsigned char cipher[16], tag[16], out[16], sentinel[16];
+    memset(sentinel, 0xa5, sizeof sentinel);
+    phase2_ok(idris_openssl_aead(ctx, 1, name, key, k, nonce, NULL, 0,
+                                plain, 16, cipher, tag));
+    phase2_hex(cipher, 16, ciphertext);
+    phase2_hex(tag, 16, tagtext);
+    memset(out, 0xa5, sizeof out);
+    phase2_ok(idris_openssl_aead(ctx, 0, name, key, k, nonce, NULL, 0,
+                                cipher, 16, out, tag));
+    assert(memcmp(out, plain, 16) == 0);
+    tag[0] ^= 1;
+    memcpy(out, sentinel, 16);
+    phase2_fail(idris_openssl_aead(ctx, 0, name, key, k, nonce, NULL, 0,
+                                  cipher, 16, out, tag));
+    assert(memcmp(out, sentinel, 16) == 0);
+    tag[0] ^= 1;
+    cipher[0] ^= 1;
+    phase2_fail(idris_openssl_aead(ctx, 0, name, key, k, nonce, NULL, 0,
+                                  cipher, 16, out, tag));
+    assert(memcmp(out, sentinel, 16) == 0);
+    cipher[0] ^= 1;
+    nonce[0] ^= 1;
+    phase2_fail(idris_openssl_aead(ctx, 0, name, key, k, nonce, NULL, 0,
+                                  cipher, 16, out, tag));
+    assert(memcmp(out, sentinel, 16) == 0);
+    nonce[0] = 0;
+    phase2_fail(idris_openssl_aead(ctx, 1, name, key, k-1, nonce, NULL, 0,
+                                  plain, 16, cipher, tag));
+    /* Empty message, nonempty AAD (different nonce for same key). */
+    nonce[0] = 1;
+    phase2_ok(idris_openssl_aead(ctx, 1, name, key, k, nonce, "aad", 3,
+                                NULL, 0, NULL, tag));
+    phase2_ok(idris_openssl_aead(ctx, 0, name, key, k, nonce, "aad", 3,
+                                NULL, 0, NULL, tag));
+    phase2_fail(idris_openssl_aead(ctx, 0, name, key, k, nonce, "bad", 3,
+                                  NULL, 0, NULL, tag));
+}
+static void phase2_tests(void) {
+    void *ctx = phase2_value(idris_openssl_context_new());
+    void *provider = phase2_value(idris_openssl_provider_load(ctx, "default"));
+    phase2_digest(ctx, "SHA224", 28,
+                  "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7");
+    phase2_digest(ctx, "SHA256", 32,
+                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    phase2_digest(ctx, "SHA384", 48,
+                  "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+    phase2_digest(ctx, "SHA512", 64,
+                  "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+    phase2_digest(ctx, "SHA3-224", 28,
+                  "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf");
+    phase2_digest(ctx, "SHA3-256", 32,
+                  "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    phase2_digest(ctx, "SHA3-384", 48,
+                  "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25");
+    phase2_digest(ctx, "SHA3-512", 64,
+                  "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0");
+    phase2_digest(ctx, "SHAKE128", 32,
+                  "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8");
+    phase2_digest(ctx, "SHAKE256", 32,
+                  "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739");
+    phase2_digest(ctx, "SHA512-224", 28,
+                  "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa");
+    phase2_digest(ctx, "SHA512-256", 32,
+                  "53048e2681941ef99b2e29b76b4c7dabe4c2d0c634fc6d46e0e2f13107e7af23");
+    void *bad = idris_openssl_digest_new(ctx, "NOT-A-DIGEST");
+    assert(bad && idris_openssl_result_status(bad) != 0);
+    assert(idris_openssl_result_count(bad) > 0);
+    idris_openssl_result_free(bad);
+    void *d = phase2_value(idris_openssl_digest_new(ctx, "SHA256"));
+    unsigned char too_small[31] = {0};
+    phase2_fail(idris_openssl_digest_final(d, too_small, sizeof too_small));
+    idris_openssl_digest_free(d);
+    phase2_mac(ctx, "HMAC", "SHA256", (const unsigned char *)"key", 3,
+               "abc", 3, 32, "9c196e32dc0175f86f4b1cb89289d6619de6bee699e4c378e68309ed97a1a6ab");
+    phase2_mac(ctx, "HMAC", "SHA384", (const unsigned char *)"key", 3,
+               "abc", 3, 48, "30ddb9c8f347cffbfb44e519d814f074cf4047a55d6f563324f1c6a33920e5edfb2a34bac60bdc96cd33a95623d7d638");
+    phase2_mac(ctx, "HMAC", "SHA512", (const unsigned char *)"key", 3,
+               "abc", 3, 64, "3926a207c8c42b0c41792cbd3e1a1aaaf5f7a25704f62dfc939c4987dd7ce060009c5bb1c2447355b3216f10b537e9afa7b64a4e5391b0d631172d07939e087a");
+    unsigned char mkey[32] = {0};
+    phase2_mac(ctx, "CMAC", "AES-128-CBC", mkey, 16,
+               "abc", 3, 16, "36539e108b28e049c6c076f613e52fd6");
+    phase2_mac(ctx, "CMAC", "AES-192-CBC", mkey, 24,
+               "abc", 3, 16, "ee8a8b963c1795e387be77f123a9a873");
+    phase2_mac(ctx, "CMAC", "AES-256-CBC", mkey, 32,
+               "abc", 3, 16, "474509234371bcb287bc867d505983a3");
+    for (unsigned i = 0; i < 32; ++i) mkey[i] = (unsigned char)(0x40+i);
+    const unsigned char kmacmsg[4] = {0, 1, 2, 3};
+    phase2_mac(ctx, "KMAC-128", "", mkey, 32, kmacmsg, 4, 32,
+               "e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e");
+    phase2_aead(ctx, "AES-128-GCM", 16,
+                "0388dace60b6a392f328c2b971b2fe78", "ab6e47d42cec13bdf53a67b21257bddf");
+    phase2_aead(ctx, "AES-192-GCM", 24,
+                "98e7247c07f0fe411c267e4384b0f600", "2ff58d80033927ab8ef4d4587514f0fb");
+    phase2_aead(ctx, "AES-256-GCM", 32,
+                "cea7403d4d606b6e074ec5d3baf39d18", "d0d1c8a799996bf0265b98b5d48ab919");
+    phase2_aead(ctx, "CHACHA20-POLY1305", 32,
+                "9f07e7be5551387a98ba977c732d080d", "c34a88047320f52aa2c6683ef8084d2f");
+    /* NIST SP 800-185 KMAC Sample #4 (binary customization parameter). */
+    const char customization[] = "My Tagged Application";
+    void *km = phase2_value(idris_openssl_mac_new(ctx, "KMAC-256", "",
+        mkey, 32, 64, customization, sizeof customization - 1));
+    unsigned char kmout[64];
+    phase2_ok(idris_openssl_mac_update(km, kmacmsg, sizeof kmacmsg));
+    phase2_ok(idris_openssl_mac_final(km, kmout, sizeof kmout));
+    phase2_hex(kmout, sizeof kmout,
+        "20c570c31346f703c9ac36c61c03cb64c3970d0cfc787e9b79599d273a68d2f7f"
+        "69d4cc3de9d104a351689f27cf6f5951f0103f33f4f24871024d9c27773a8dd");
+    idris_openssl_mac_free(km);
+    phase2_fail(idris_openssl_mac_new(ctx, "HMAC", "SHA256",
+                                    mkey, 32, 32, customization, 1));
+    unsigned char out[42], ikm[22], salt[13], info[10];
+    memset(ikm, 0x0b, sizeof ikm);
+    for (unsigned i = 0; i < sizeof salt; ++i) salt[i] = (unsigned char)i;
+    for (unsigned i = 0; i < sizeof info; ++i) info[i] = (unsigned char)(0xf0+i);
+    phase2_ok(idris_openssl_kdf(ctx, 0, "SHA256", ikm, 22, salt, 13,
+                                info, 10, 0, 0, 0, 0, out, 42));
+    phase2_hex(out, 42, "3cb25f25faacd57a90434f64d0362f2a"
+                         "2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+                         "34007208d5b887185865");
+    phase2_ok(idris_openssl_kdf(ctx, 1, "SHA256", "password", 8,
+                                "0123456789abcdef", 16, NULL, 0,
+                                1000, 0, 0, 0, out, 32));
+    phase2_hex(out, 32, "8514638175a45bc45eb1f22f04ff7d27"
+                         "f4f8be480498c455ff4b494ce8d1e7d2");
+    phase2_ok(idris_openssl_kdf(ctx, 2, "", "password", 8,
+                                "0123456789abcdef", 16, NULL, 0,
+                                16, 1, 1, 1048576, out, 32));
+    phase2_hex(out, 32, "db885f03dc745e902eeb05b2da65ca0e"
+                         "ccd5ed5bc3e7160a5ea7f35e217c929f");
+    phase2_ok(idris_openssl_kdf(ctx, 3, "", "password", 8,
+                                "0123456789abcdef", 16, NULL, 0,
+                                2, 32, 1, 0, out, 32));
+    phase2_hex(out, 32, "8682131e5250f414120c53371093f4c5"
+                         "e539d0606c98cb5c2e74e198ba2296e3");
+    memset(out, 0xa5, sizeof out);
+    phase2_fail(idris_openssl_kdf(ctx, 2, "", "password", 8,
+                                  "0123456789abcdef", 16, NULL, 0,
+                                  16, 1, 1, 1, out, 32));
+    for (size_t i = 0; i < sizeof out; ++i) assert(out[i] == 0xa5);
+    /* A secure destination uses a secure temporary derivation buffer. */
+    void *heap = idris_openssl_secure_init(65536, 32);
+    assert(idris_openssl_result_status(heap) == 0 ||
+           idris_openssl_result_status(heap) == 3);
+    idris_openssl_result_free(heap);
+    void *secret_out = phase2_value(idris_openssl_secret_new(42, 1));
+    assert(CRYPTO_secure_allocated(secret_out));
+    size_t before = CRYPTO_secure_used();
+    phase2_ok(idris_openssl_kdf(ctx, 0, "SHA256", ikm, 22, salt, 13,
+                                info, 10, 0, 0, 0, 0, secret_out, 42));
+    phase2_hex(secret_out, 42, "3cb25f25faacd57a90434f64d0362f2a"
+                                "2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+                                "34007208d5b887185865");
+    assert(CRYPTO_secure_used() == before);
+    idris_openssl_secret_free(secret_out, 42);
+    assert(CRYPTO_secure_used() == 0);
+    assert(CRYPTO_secure_malloc_done() == 1);
+    phase2_ok(idris_openssl_unload_result(provider));
+    idris_openssl_context_free(ctx);
+}
+
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 3);
+    assert(idris_openssl_abi() == 4);
+    phase2_tests();
     assert(idris_openssl_version());
     assert(idris_openssl_random(a, sizeof a, 0) == 0);
     assert(idris_openssl_random(b, sizeof b, 1) == 0);

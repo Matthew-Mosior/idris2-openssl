@@ -8,6 +8,12 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include <openssl/evp.h>
+#include <openssl/kdf.h>
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#include <limits.h>
+
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
 #error OpenSSL 3.5 or later is required
 #endif
@@ -26,7 +32,7 @@ uint64_t idris_openssl_init(void) {
     ERR_clear_error();
     return 0;
 }
-uint32_t idris_openssl_abi(void) { return 3; }
+uint32_t idris_openssl_abi(void) { return 4; }
 const char *idris_openssl_version(void) {
     return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -342,4 +348,286 @@ uint64_t idris_openssl_secret_copy(void *dst, const void *src, uint64_t n) {
     if (n > SIZE_MAX || (n && (!dst || !src))) return 1;
     if (n) memmove(dst, src, (size_t)n);
     return 0;
+}
+
+/* EVP operations. All failures are captured before cleanup. */
+
+static int buffer_ok(const void *p, uint64_t n) {
+    return n <= SIZE_MAX && (!n || p != NULL);
+}
+
+/* A digest context owns its fetched algorithm and is single-finalization. */
+typedef struct {
+    EVP_MD *md;
+    EVP_MD_CTX *ctx;
+    int finished;
+} digest_state;
+
+void idris_openssl_digest_free(void *ptr) {
+    digest_state *s = ptr;
+    if (s) {
+        EVP_MD_CTX_free(s->ctx);
+        EVP_MD_free(s->md);
+        OPENSSL_free(s);
+    }
+}
+
+void *idris_openssl_digest_new(void *ctx, const char *name) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx || !name || !*name) { r->status = 1; return r; }
+    digest_state *s = OPENSSL_zalloc(sizeof *s);
+    if (s) {
+        s->md = EVP_MD_fetch(ctx, name, NULL);
+        if (s->md) s->ctx = EVP_MD_CTX_new();
+    }
+    if (!s || !s->ctx || EVP_DigestInit_ex2(s->ctx, s->md, NULL) != 1) {
+        capture(r);
+        idris_openssl_digest_free(s);
+    } else r->value = s;
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_digest_update(void *ptr, const void *in, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    digest_state *s = ptr;
+    if (!s || s->finished || !buffer_ok(in, n)) { r->status = 1; return r; }
+    if (n && EVP_DigestUpdate(s->ctx, in, (size_t)n) != 1) {
+        s->finished = 1;
+        capture(r);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_digest_final(void *ptr, void *out, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    digest_state *s = ptr;
+    if (!s || s->finished || !n || !buffer_ok(out, n)) {
+        r->status = 1; return r;
+    }
+    int xof = (EVP_MD_get_flags(s->md) & EVP_MD_FLAG_XOF) != 0;
+    int size = EVP_MD_get_size(s->md);
+    if (!xof && (size <= 0 || n != (uint64_t)size)) {
+        r->status = 1; return r;
+    }
+    s->finished = 1;
+    unsigned int actual = 0;
+    int ok = xof ? EVP_DigestFinalXOF(s->ctx, out, (size_t)n)
+                 : EVP_DigestFinal_ex(s->ctx, out, &actual);
+    if (ok != 1 || (!xof && actual != n)) {
+        capture(r); OPENSSL_cleanse(out, (size_t)n);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+/* EVP_MAC: algorithm and parameter selection are restricted by Idris. */
+typedef struct {
+    EVP_MAC *mac;
+    EVP_MAC_CTX *ctx;
+    int finished;
+} mac_state;
+
+void idris_openssl_mac_free(void *ptr) {
+    mac_state *s = ptr;
+    if (s) {
+        EVP_MAC_CTX_free(s->ctx);
+        EVP_MAC_free(s->mac);
+        OPENSSL_free(s);
+    }
+}
+
+void *idris_openssl_mac_new(void *ctx, const char *name, const char *param,
+                           const void *key, uint64_t keylen, uint64_t outlen,
+                           const void *custom, uint64_t customlen) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx || !name || !param || !keylen || !buffer_ok(key, keylen) ||
+        !outlen || outlen > SIZE_MAX || !buffer_ok(custom, customlen)) {
+        r->status = 1; return r;
+    }
+    OSSL_PARAM params[3];
+    size_t i = 0, size = (size_t)outlen;
+    if (strcmp(name, "HMAC") == 0 && !customlen)
+        params[i++] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST,
+                                                       (char *)param, 0);
+    else if (strcmp(name, "CMAC") == 0 && !customlen)
+        params[i++] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_CIPHER,
+                                                       (char *)param, 0);
+    else if (strcmp(name, "KMAC-128") == 0 || strcmp(name, "KMAC-256") == 0) {
+        params[i++] = OSSL_PARAM_construct_size_t(OSSL_MAC_PARAM_SIZE, &size);
+        if (customlen) params[i++] = OSSL_PARAM_construct_octet_string(
+            OSSL_MAC_PARAM_CUSTOM, (void *)custom, (size_t)customlen);
+    }
+    else { r->status = 1; return r; }
+    params[i] = OSSL_PARAM_construct_end();
+    mac_state *s = OPENSSL_zalloc(sizeof *s);
+    if (s) {
+        s->mac = EVP_MAC_fetch(ctx, name, NULL);
+        if (s->mac) s->ctx = EVP_MAC_CTX_new(s->mac);
+    }
+    if (!s || !s->ctx || EVP_MAC_init(s->ctx, key, (size_t)keylen, params) != 1 ||
+        EVP_MAC_CTX_get_mac_size(s->ctx) != size) {
+        capture(r); idris_openssl_mac_free(s);
+    } else r->value = s;
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_mac_update(void *ptr, const void *in, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    mac_state *s = ptr;
+    if (!s || s->finished || !buffer_ok(in, n)) { r->status = 1; return r; }
+    if (n && EVP_MAC_update(s->ctx, in, (size_t)n) != 1) {
+        s->finished = 1; capture(r);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_mac_final(void *ptr, void *out, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    mac_state *s = ptr;
+    if (!s || s->finished || !n || !buffer_ok(out, n) ||
+        EVP_MAC_CTX_get_mac_size(s->ctx) != n) { r->status = 1; return r; }
+    s->finished = 1;
+    size_t actual = 0;
+    if (EVP_MAC_final(s->ctx, out, &actual, (size_t)n) != 1 || actual != n) {
+        capture(r); OPENSSL_cleanse(out, (size_t)n);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+/* One-shot AEAD. Decryption never writes unauthenticated plaintext into
+ * caller storage. The scratch allocation is cleared on every exit. */
+void *idris_openssl_aead(void *ctx, int enc, const char *name,
+                         const void *key, uint64_t keylen, const void *nonce,
+                         const void *aad, uint64_t aadlen, const void *in,
+                         uint64_t n, void *out, void *tag) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx || !name || !key || !nonce || !tag ||
+        (enc != 0 && enc != 1) || n > INT_MAX || aadlen > INT_MAX ||
+        !buffer_ok(in, n) || !buffer_ok(out, n) || !buffer_ok(aad, aadlen) ||
+        (strcmp(name, "AES-128-GCM") && strcmp(name, "AES-192-GCM") &&
+         strcmp(name, "AES-256-GCM") && strcmp(name, "CHACHA20-POLY1305"))) {
+        r->status = 1; return r;
+    }
+    EVP_CIPHER *cipher = EVP_CIPHER_fetch(ctx, name, NULL);
+    EVP_CIPHER_CTX *c = cipher ? EVP_CIPHER_CTX_new() : NULL;
+    size_t cap = (size_t)n + EVP_MAX_BLOCK_LENGTH;
+    unsigned char *tmp = c ? OPENSSL_malloc(cap) : NULL;
+    unsigned char localtag[16];
+    int len = 0, final = 0;
+    if (!cipher || !c || !tmp) goto fail;
+    if (keylen != (uint64_t)EVP_CIPHER_get_key_length(cipher)) {
+        r->status = 1; goto done;
+    }
+    if (EVP_CipherInit_ex2(c, cipher, NULL, NULL, enc, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, 12, NULL) != 1 ||
+        EVP_CipherInit_ex2(c, NULL, key, nonce, enc, NULL) != 1 ||
+        (aadlen && EVP_CipherUpdate(c, NULL, &len, aad, (int)aadlen) != 1))
+        goto fail;
+    len = 0;
+    if (n && EVP_CipherUpdate(c, tmp, &len, in, (int)n) != 1) goto fail;
+    if (!enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, 16, tag) != 1)
+        goto fail;
+    if (EVP_CipherFinal_ex(c, tmp + len, &final) != 1) goto fail;
+    if (len < 0 || final < 0 || (uint64_t)len + (uint64_t)final != n) goto fail;
+    if (enc && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, localtag) != 1)
+        goto fail;
+    if (n) memmove(out, tmp, (size_t)n);
+    if (enc) memcpy(tag, localtag, 16);
+    goto done;
+fail:
+    capture(r);
+done:
+    OPENSSL_cleanse(localtag, sizeof localtag);
+    OPENSSL_clear_free(tmp, cap);
+    EVP_CIPHER_CTX_free(c);
+    EVP_CIPHER_free(cipher);
+    ERR_clear_error();
+    return r;
+}
+
+/* KDF output is committed only after successful derivation. The caller
+ * supplies resource limits; Argon2 uses one execution thread. */
+void *idris_openssl_kdf(void *ctx, int kind, const char *digest,
+                        const void *key, uint64_t keylen, const void *salt,
+                        uint64_t saltlen, const void *info, uint64_t infolen,
+                        uint64_t cost, uint32_t rvalue, uint32_t parallel,
+                        uint64_t maxmem, void *out, uint64_t n) {
+    allocation_result *res = new_result();
+    if (!res) return NULL;
+    if (!ctx || !digest || !keylen || !n || !buffer_ok(key, keylen) ||
+        !buffer_ok(salt, saltlen) || !buffer_ok(info, infolen) ||
+        !buffer_ok(out, n) || kind < 0 || kind > 3 ||
+        (kind != 0 && infolen != 0)) {
+        res->status = 1; return res;
+    }
+    const char *names[] = {"HKDF", "PBKDF2", "SCRYPT", "ARGON2ID"};
+    OSSL_PARAM p[10]; size_t i = 0;
+    uint32_t iterations = (uint32_t)cost, threads = 1;
+    int mode = EVP_KDF_HKDF_MODE_EXTRACT_AND_EXPAND;
+    int pkcs5 = 0;
+    p[i++] = OSSL_PARAM_construct_octet_string(
+        kind == 0 ? OSSL_KDF_PARAM_KEY : OSSL_KDF_PARAM_PASSWORD,
+        (void *)key, (size_t)keylen);
+    /* Use a non-null address even for zero-length octet strings. */
+    unsigned char empty = 0;
+    p[i++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
+        saltlen ? (void *)salt : &empty, (size_t)saltlen);
+    if (kind <= 1) p[i++] = OSSL_PARAM_construct_utf8_string(
+        OSSL_KDF_PARAM_DIGEST, (char *)digest, 0);
+    if (kind == 0) {
+        p[i++] = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &mode);
+        p[i++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,
+            infolen ? (void *)info : &empty, (size_t)infolen);
+    } else if (kind == 1) {
+        if (!cost || cost > UINT32_MAX) { res->status = 1; return res; }
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &iterations);
+        p[i++] = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_PKCS5, &pkcs5);
+    } else if (kind == 2) {
+        if (cost < 2 || (cost & (cost - 1)) || !rvalue || !parallel || !maxmem) {
+            res->status = 1; return res;
+        }
+        p[i++] = OSSL_PARAM_construct_uint64(OSSL_KDF_PARAM_SCRYPT_N, &cost);
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_SCRYPT_R, &rvalue);
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_SCRYPT_P, &parallel);
+        p[i++] = OSSL_PARAM_construct_uint64(OSSL_KDF_PARAM_SCRYPT_MAXMEM, &maxmem);
+    } else {
+        if (!cost || cost > UINT32_MAX || !parallel || saltlen < 8 ||
+            (uint64_t)rvalue < 8 * (uint64_t)parallel) {
+            res->status = 1; return res;
+        }
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ITER, &iterations);
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_MEMCOST, &rvalue);
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_ARGON2_LANES, &parallel);
+        p[i++] = OSSL_PARAM_construct_uint32(OSSL_KDF_PARAM_THREADS, &threads);
+    }
+    p[i] = OSSL_PARAM_construct_end();
+    EVP_KDF *kdf = EVP_KDF_fetch(ctx, names[kind], NULL);
+    EVP_KDF_CTX *k = kdf ? EVP_KDF_CTX_new(kdf) : NULL;
+    int secure = CRYPTO_secure_allocated(out);
+    unsigned char *tmp = k ? (secure ? OPENSSL_secure_malloc((size_t)n)
+                                    : OPENSSL_malloc((size_t)n)) : NULL;
+    if (secure && tmp && !CRYPTO_secure_allocated(tmp)) {
+        OPENSSL_clear_free(tmp, (size_t)n);
+        tmp = NULL;
+    }
+    if (!k || !tmp || EVP_KDF_derive(k, tmp, (size_t)n, p) != 1) capture(res);
+    else memmove(out, tmp, (size_t)n);
+    if (secure) OPENSSL_secure_clear_free(tmp, (size_t)n);
+    else OPENSSL_clear_free(tmp, (size_t)n);
+    EVP_KDF_CTX_free(k);
+    EVP_KDF_free(kdf);
+    ERR_clear_error();
+    return res;
 }

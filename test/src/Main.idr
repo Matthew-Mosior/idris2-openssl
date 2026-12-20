@@ -56,10 +56,115 @@ arrayChecks t =
     isFalse (Right False) = True
     isFalse _ = False
 
+checkClosedDigest :
+     Either OpenSSLError (DigestContext 32)
+  -> CArray World 32 Bits8
+  -> F1 World Bool
+checkClosedDigest (Left _) _ t = False # t
+checkClosedDigest (Right d) out t =
+  let res # t := finalDigest d out t
+   in case res of
+        Left ResourceClosed => True # t
+        _                   => False # t
+
+||| Exercise the high-level digest API and escaped-handle rejection.
+phase2DigestChecks : F1 World (List (String, Bool))
+phase2DigestChecks t =
+  let msg # t := the (F1 World (CArrayS World 3 Bits8)) (calloc1 Bits8 3) t
+      out # t := the (F1 World (CArray World 32 Bits8)) (calloc1 Bits8 32) t
+      () # t := Data.C.Array.set msg FZ 97 t
+      () # t := Data.C.Array.set msg (FS FZ) 98 t
+      () # t := Data.C.Array.set msg (FS (FS FZ)) 99 t
+      rc # t := withContext (\ctx => digest ctx SHA256 msg out) t
+      first # t := Data.C.Array.get out FZ t
+      escaped # t := withContext (\ctx =>
+        withDigest ctx SHA256 (\d, t => Right d # t)) t
+      closed # t := checkClosedDigest escaped out t
+      () # t := frees1 msg t
+      () # t := free1 out t
+   in [("SHA256 digest", isSuccess rc && first == 0xba),
+       ("escaped digest rejected", closed)] # t
+
+||| Compare a computed tag with a matching and a tampered tag.
+phase2MACChecks : F1 World (List (String, Bool))
+phase2MACChecks t =
+  let msg # t := the (F1 World (CArrayS World 3 Bits8)) (calloc1 Bits8 3) t
+      tag # t := the (F1 World (CArray World 32 Bits8)) (calloc1 Bits8 32) t
+      result # t := withContext (\ctx => withSecret 32 ClearedMemory $ \key, t =>
+        let rc # t := mac ctx HMAC_SHA256 key msg tag t in
+          case rc of
+            Left e => Left e # t
+            Right () =>
+              let yes # t := verifyMAC ctx HMAC_SHA256 key msg tag t
+                  first # t := Data.C.Array.get tag FZ t
+                  () # t := Data.C.Array.set tag FZ (first + 1) t
+                  no # t := verifyMAC ctx HMAC_SHA256 key msg tag t
+               in case (yes, no) of
+                    (Right True, Right False) => Right True # t
+                    _ => Right False # t) t
+      () # t := frees1 msg t
+      () # t := free1 tag t
+   in [("HMAC constant-time verification", case result of
+          Right True => True
+          _ => False)] # t
+
+||| Exercise AEAD authentication before writing caller-owned plaintext.
+phase2CipherChecks : F1 World (List (String, Bool))
+phase2CipherChecks t =
+  let nonce # t := the (F1 World (CArray World 12 Bits8)) (calloc1 Bits8 12) t
+      aad # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
+      plain # t := the (F1 World (CArrayS World 16 Bits8)) (calloc1 Bits8 16) t
+      cipher # t := the (F1 World (CArray World 16 Bits8)) (calloc1 Bits8 16) t
+      tag # t := the (F1 World (CArray World 16 Bits8)) (calloc1 Bits8 16) t
+      out # t := the (F1 World (CArrayS World 16 Bits8)) (calloc1 Bits8 16) t
+      result # t := withContext (\ctx => withSecret 32 ClearedMemory $ \key, t =>
+        let enc # t := encryptAEAD ctx AES256GCM key nonce aad plain cipher tag t in
+          case enc of
+            Left e => Left e # t
+            Right () =>
+              let dec # t := decryptAEAD ctx AES256GCM key nonce aad cipher tag out t
+                  equal # t := constantTimeEqualS plain out t
+                  first # t := Data.C.Array.get tag FZ t
+                  () # t := Data.C.Array.set tag FZ (first + 1) t
+                  () # t := Data.C.Array.set out FZ 0xa5 t
+                  bad # t := decryptAEAD ctx AES256GCM key nonce aad cipher tag out t
+                  unchanged # t := Data.C.Array.get out FZ t
+               in case (dec, equal, bad) of
+                    (Right (), Right True, Left _) => Right (unchanged == 0xa5) # t
+                    _ => Right False # t) t
+      () # t := free1 nonce t
+      () # t := free1 aad t
+      () # t := frees1 plain t
+      () # t := free1 cipher t
+      () # t := free1 tag t
+      () # t := frees1 out t
+   in [("AEAD round trip and tamper rejection", case result of
+          Right True => True
+          _ => False)] # t
+
+||| Derive twice into separate managed buffers and compare the results.
+phase2KDFChecks : F1 World (List (String, Bool))
+phase2KDFChecks t =
+  let salt # t := the (F1 World (CArray World 16 Bits8)) (calloc1 Bits8 16) t
+      info # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
+      res # t := withContext (\ctx => withSecret 32 ClearedMemory $ \key =>
+        withSecret 32 ClearedMemory $ \a => withSecret 32 ClearedMemory $ \b, t =>
+          let ra # t := hkdf ctx KDF_SHA256 key salt info a t
+              rb # t := hkdf ctx KDF_SHA256 key salt info b t
+           in case (ra, rb) of
+                (Right (), Right ()) => secretEqual a b t
+                (Left e, _) => Left e # t
+                (_, Left e) => Left e # t) t
+      () # t := free1 salt t
+      () # t := free1 info t
+   in [("HKDF managed output", case res of
+          Right True => True
+          _ => False)] # t
+
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))
-  check "ABI version" (!(abiVersion) == 3)
+  check "ABI version" (!(abiVersion) == 4)
   putStrLn !(version)
   check "default provider" (isSuccess !(probeProvider "default"))
   check "invalid provider" (not (isSuccess !(probeProvider "")))
@@ -127,4 +232,9 @@ main = do
     _ => False)
   results <- runIO arrayChecks
   traverse_ (\(label, ok) => check label ok) results
+  ds <- runIO phase2DigestChecks
+  ms <- runIO phase2MACChecks
+  cs <- runIO phase2CipherChecks
+  ks <- runIO phase2KDFChecks
+  traverse_ (\(label, ok) => check label ok) (ds ++ ms ++ cs ++ ks)
   putStrLn "OpenSSL Idris2 smoke tests passed"

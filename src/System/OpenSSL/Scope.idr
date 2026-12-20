@@ -1,6 +1,8 @@
 module System.OpenSSL.Scope
 
 import public Control.Monad.Elin
+import Crypto.OpenSSL.Digest
+import Crypto.OpenSSL.MAC
 import Crypto.OpenSSL.Secret
 import System.OpenSSL.Context
 import System.OpenSSL.Provider
@@ -37,3 +39,17 @@ withSecretE : (n : Nat) -> SecretStorage
            -> (SecretBuffer n -> Elin World [OpenSSLError] a)
            -> Elin World [OpenSSLError] a
 withSecretE = withSecretM
+
+||| Scope a digest context with typed exception handling.
+export
+withDigestE : {n : Nat} -> LibraryContext World -> DigestAlgorithm n
+           -> (DigestContext n -> Elin World [OpenSSLError] a)
+           -> Elin World [OpenSSLError] a
+withDigestE ctx alg use = openssl (withDigest ctx alg (asF1 . use))
+
+||| Scope a MAC context with typed exception handling.
+export
+withMACE : {k, n : Nat} -> LibraryContext World -> MACAlgorithm n
+        -> SecretBuffer k -> (MACContext n -> Elin World [OpenSSLError] a)
+        -> Elin World [OpenSSLError] a
+withMACE ctx alg key use = openssl (withMAC ctx alg key (asF1 . use))

@@ -151,3 +151,58 @@ prim__resultData : AnyPtr -> Bits64 -> PrimIO String
 export
 %foreign "C:idris_openssl_result_flags, openssl-idris"
 prim__resultFlags : AnyPtr -> Bits64 -> PrimIO Int
+
+||| Allocate and initialize a fetched EVP message digest.
+export
+%foreign "C:idris_openssl_digest_new, openssl-idris"
+prim__digestNew : AnyPtr -> String -> PrimIO AnyPtr
+
+||| Release a native digest and its fetched algorithm.
+export
+%foreign "C:idris_openssl_digest_free, openssl-idris"
+prim__digestFree : AnyPtr -> PrimIO ()
+
+||| Feed bytes into a live digest context.
+export
+%foreign "C:idris_openssl_digest_update, openssl-idris"
+prim__digestUpdate : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Finalize a fixed digest or SHAKE output once.
+export
+%foreign "C:idris_openssl_digest_final, openssl-idris"
+prim__digestFinal : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Allocate and initialize an EVP MAC with optional customization.
+export
+%foreign "C:idris_openssl_mac_new, openssl-idris"
+prim__macNew : AnyPtr -> String -> String -> AnyPtr -> Bits64 -> Bits64
+           -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Release a native MAC and its fetched algorithm.
+export
+%foreign "C:idris_openssl_mac_free, openssl-idris"
+prim__macFree : AnyPtr -> PrimIO ()
+
+||| Feed bytes into a live MAC context.
+export
+%foreign "C:idris_openssl_mac_update, openssl-idris"
+prim__macUpdate : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Finalize a MAC into an exact-length destination.
+export
+%foreign "C:idris_openssl_mac_final, openssl-idris"
+prim__macFinal : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Encrypt or authenticate and decrypt a complete AEAD message.
+export
+%foreign "C:idris_openssl_aead, openssl-idris"
+prim__aead : AnyPtr -> Int -> String -> AnyPtr -> Bits64 -> AnyPtr
+          -> AnyPtr -> Bits64 -> AnyPtr -> Bits64 -> AnyPtr -> AnyPtr
+          -> PrimIO AnyPtr
+
+||| Derive key material using a fetched EVP KDF.
+export
+%foreign "C:idris_openssl_kdf, openssl-idris"
+prim__kdf : AnyPtr -> Int -> String -> AnyPtr -> Bits64 -> AnyPtr
+         -> Bits64 -> AnyPtr -> Bits64 -> Bits64 -> Bits32 -> Bits32
+         -> Bits64 -> AnyPtr -> Bits64 -> PrimIO AnyPtr

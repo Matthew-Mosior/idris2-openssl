@@ -38,4 +38,17 @@ void *idris_openssl_secret_new(uint64_t, int);
 void idris_openssl_secret_free(void *, uint64_t);
 void *idris_openssl_random_default_result(void *, uint64_t, int);
 uint64_t idris_openssl_secret_copy(void *, const void *, uint64_t);
+/* EVP bindings. */
+void *idris_openssl_digest_new(void *, const char *);
+void idris_openssl_digest_free(void *);
+void *idris_openssl_digest_update(void *, const void *, uint64_t);
+void *idris_openssl_digest_final(void *, void *, uint64_t);
+void *idris_openssl_mac_new(void *, const char *, const char *,
+                            const void *, uint64_t, uint64_t,
+                            const void *, uint64_t);
+void idris_openssl_mac_free(void *);
+void *idris_openssl_mac_update(void *, const void *, uint64_t);
+void *idris_openssl_mac_final(void *, void *, uint64_t);
+void *idris_openssl_aead(void *, int, const char *, const void *, uint64_t, const void *, const void *, uint64_t, const void *, uint64_t, void *, void *);
+void *idris_openssl_kdf(void *, int, const char *, const void *, uint64_t, const void *, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, void *, uint64_t);
 #endif

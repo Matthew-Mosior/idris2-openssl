@@ -9,6 +9,10 @@ depends    = base
            , ref1
            , elin
 modules    = Crypto.OpenSSL
+           , Crypto.OpenSSL.Digest
+           , Crypto.OpenSSL.MAC
+           , Crypto.OpenSSL.Cipher
+           , Crypto.OpenSSL.KDF
            , Crypto.OpenSSL.Memory
            , Crypto.OpenSSL.Random
            , Crypto.OpenSSL.Secret

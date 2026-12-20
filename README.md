@@ -51,6 +51,9 @@ Chez executable application directory.
 - Explicit secure heap allocation without ordinary-memory fallback.
 - Typed exceptions and scoped cleanup using
   [elin](https://github.com/stefan-hoeck/idris2-elin).
+- Incremental SHA-2, SHA-3, SHAKE and message authentication.
+- AES-GCM and ChaCha20-Poly1305 authenticated encryption.
+- HKDF, PBKDF2, scrypt and Argon2id key derivation.
 
 ## Architecture
 
@@ -63,6 +66,9 @@ flowchart TD
     C --> D
     C --> F[Internal.Resource]
     B --> F
+    A --> M[Digest / MAC / Cipher / KDF]
+    M --> F
+    M --> D
     A --> K[Scope]
     K --> F
     K --> L[elin]
@@ -93,6 +99,7 @@ The shim is responsible for:
 - Native library context allocation and destruction.
 - Provider acquisition, release and availability probing.
 - Capture of thread-local OpenSSL error stacks and their metadata.
+- EVP digest, MAC, authenticated cipher and KDF operations.
 - Transfer of native allocation results across the FFI boundary.
 
 ```mermaid
@@ -217,8 +224,18 @@ handles are rejected by the safe API.
 | `System.OpenSSL.Context` | `LibraryContext`, `withContext` |
 | `System.OpenSSL.Provider` | `probeProvider`, `withProvider` |
 | `System.OpenSSL.Error` | `OpenSSLError`, `NativeErrorFrame`, `describe` |
+| `Crypto.OpenSSL.Digest` | `DigestAlgorithm`, `DigestContext` |
+| | `withDigest`, `updateDigest`, `finalDigest`, `digest` |
+| | `updateDigestSecret`, `finalDigestSecret` |
+| `Crypto.OpenSSL.MAC` | `MACAlgorithm`, `MACContext`, `withMAC` |
+| | `withMACCustomized`, `updateMAC`, `finalMAC`, `mac` |
+| | `updateMACSecret`, `finalMACSecret`, `verifyMAC`, `verifyFinalMAC` |
+| `Crypto.OpenSSL.Cipher` | `AEAD`, `encryptAEAD`, `decryptAEAD` |
+| `Crypto.OpenSSL.KDF` | `KDFDigest`, `KDFAlgorithm`, `deriveKey` |
+| | `hkdf`, `pbkdf2`, `scrypt`, `argon2id` |
 | `System.OpenSSL.Scope` | `openssl`, `withContextE`, `withProviderE` |
 | | `withSecretE` |
+| | `withDigestE`, `withMACE` |
 | `System.OpenSSL.Prim` | Raw, unsafe C FFI |
 
 ### Random byte generation
@@ -437,6 +454,117 @@ The native shim ABI is now 3. Legacy raw scalar-returning entry points
 still report only the first error code, high-level operations use the
 new result-returning variants.
 
+### EVP cryptographic operations
+
+The EVP modules fetch algorithms from an explicitly managed library
+context. They reuse the existing resource scopes and native error
+snapshots. The selected provider must implement the requested algorithm.
+
+```mermaid
+flowchart TD
+    A[Crypto.OpenSSL] --> B[Digest / MAC]
+    A --> C[Cipher / KDF]
+    B --> D[Internal.Resource / ref1]
+    B --> E[System.OpenSSL.Prim]
+    C --> E
+    D --> E
+    C --> F[SecretBuffer / CArrayS]
+    E --> G[openssl-idris C shim]
+    G --> H[EVP_MD / EVP_MD_CTX]
+    G --> I[EVP_MAC / EVP_MAC_CTX]
+    G --> J[EVP_CIPHER / EVP_CIPHER_CTX]
+    G --> K[EVP_KDF / EVP_KDF_CTX]
+```
+
+#### Message digests
+
+`DigestAlgorithm n` indexes fixed-output SHA-2 and SHA-3 algorithms by
+output length. SHAKE128 and SHAKE256 take an explicit output length.
+`withDigest` acquires a digest context and its fetched algorithm, and
+releases both before returning. `updateDigest` accepts either `CArray`
+or `CArrayS`, while `updateDigestSecret` accepts a managed secret.
+`finalDigest` writes to an array of the selected length and
+`finalDigestSecret` writes to a managed secret. Finalization is single-use.
+Use `digest` for one-shot hashing, or `withDigestE` for typed exceptions.
+
+```idris
+import Crypto.OpenSSL
+import Data.C.Array
+
+sha256 : {n : Nat} -> CArray World n Bits8 -> CArray World 32 Bits8
+      -> F1 World (Either OpenSSLError ())
+sha256 input output = withContext $ \ctx =>
+  withProvider ctx "default" $ digest ctx SHA256 input output
+```
+
+#### Message authentication
+
+`MACAlgorithm n` supports HMAC-SHA256/384/512, AES-CMAC with 128-, 192-
+and 256-bit keys, and KMAC128/256 with a caller-selected tag length.
+Keys are managed `SecretBuffer` values. KMAC supports binary customization
+through `withMACCustomized`, `withMAC` uses an empty customization string.
+The incremental API consists of `updateMAC`, `updateMACSecret`,
+`finalMAC` and `finalMACSecret`. `mac` provides a one-shot interface.
+`verifyFinalMAC` and `verifyMAC` compare the expected tag using
+`CRYPTO_memcmp` and clear the temporary computed tag on scope exit.
+A mismatch returns `Right False`, errors return `Left`.
+`withMACE` provides the corresponding typed-exception scope.
+
+#### Symmetric encryption
+
+`AEAD k` supports AES-GCM (128-, 192- and 256-bit keys) and
+ChaCha20-Poly1305. Its type index fixes the key length, and the public
+API requires 12-byte nonces and 16-byte authentication tags.
+Plaintext uses `CArrayS`, ciphertext and tags use `CArray`, and keys use
+`SecretBuffer`. Input and output arrays must be live and must not
+alias other buffers, including the nonce, AAD and tag.
+
+```mermaid
+flowchart TD
+    A[Ciphertext / tag / AAD] --> B[EVP_CipherUpdate]
+    B --> C[Private scratch buffer]
+    C --> D{EVP_CipherFinal_ex succeeds?}
+    D -->|Yes| E[Copy authenticated plaintext to output]
+    D -->|No| F[Return error without modifying output]
+    E --> G[Scrub and free scratch]
+    F --> G
+```
+
+`encryptAEAD` and `decryptAEAD` operate on complete messages. Failed
+operations do not modify the destination. The decryption shim never
+copies plaintext to caller-owned storage before authentication succeeds.
+Temporary plaintext is held in ordinary native memory and cleared on
+all exits. Applications must ensure nonce uniqueness for each key,
+limit message sizes, and use plaintext only after a successful result.
+The native EVP update API uses signed `int` lengths, so inputs and AAD
+are limited to 2,147,483,647 bytes per call. Unauthenticated cipher modes
+and incremental AEAD are not currently exposed.
+
+#### Key derivation
+
+`deriveKey` supports HKDF, PBKDF2, scrypt and Argon2id. Passwords and
+input key material are managed secrets, salts and HKDF context information
+are caller-owned arrays. The destination is also a managed secret.
+The convenience functions `hkdf`, `pbkdf2`, `scrypt` and `argon2id`
+provide algorithm-specific parameters. PBKDF2 enables OpenSSL's lower-bound
+checks. HKDF uses extract-and-expand. Scrypt accepts an explicit maximum
+memory in bytes. Argon2id accepts iterations, memory in KiB and lanes,
+and runs with one execution thread.
+
+Derivation is performed into temporary storage, using the secure heap if
+the destination is a secure allocation. The derived bytes are committed
+only on success, and temporary storage is scrubbed and freed. This does
+not guarantee that all provider-internal working memory uses the secure
+heap. Applications must choose suitable password KDF costs and cap any
+untrusted resource parameters. These computations are synchronous and
+may block the calling native thread.
+
+All EVP scopes are sequential and inherit the existing cleanup and
+native-thread restrictions. Digest and MAC finalization is tracked at
+runtime in the native context, the type indices enforce buffer lengths,
+not compile-time consumption of a context. Arbitrary runtime exceptions
+and asynchronous cancellation are not guaranteed to release resources.
+
 ### Limitations
 
 Managed resources are currently intended for sequential computations
@@ -473,3 +601,13 @@ equality, closed secret handles, native error stacks, nested Elin
 scopes and invalidation following a typed exception. Tests also cover
 scrubbable array random generation, cleansing, equality and copying into
 managed secret buffers.
+
+Additional native tests include known-answer vectors for SHA-2, SHA-3,
+SHAKE, HMAC, CMAC, KMAC, AES-GCM, ChaCha20-Poly1305, HKDF, PBKDF2,
+scrypt and Argon2id, plus invalid lengths, finalized contexts,
+tampered tags, ciphertext, nonces and AAD, secure KDF output,
+and unchanged output on failed authentication or derivation.
+
+Idris2 integration tests exercise the digest API, escaped digest
+handles, MAC verification, authenticated encryption and managed
+HKDF output.
