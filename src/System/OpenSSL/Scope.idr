@@ -3,7 +3,9 @@ module System.OpenSSL.Scope
 import public Control.Monad.Elin
 import Crypto.OpenSSL.Digest
 import Crypto.OpenSSL.MAC
+import Crypto.OpenSSL.PKey
 import Crypto.OpenSSL.Secret
+import Data.C.Array
 import System.OpenSSL.Context
 import System.OpenSSL.Provider
 import System.OpenSSL.Error
@@ -53,3 +55,28 @@ withMACE : {k, n : Nat} -> LibraryContext World -> MACAlgorithm n
         -> SecretBuffer k -> (MACContext n -> Elin World [OpenSSLError] a)
         -> Elin World [OpenSSLError] a
 withMACE ctx alg key use = openssl (withMAC ctx alg key (asF1 . use))
+
+||| Scope a generated private key with typed exception handling.
+export
+withPrivateKeyE : LibraryContext World -> (alg : KeyAlgorithm)
+               -> (PrivateKey alg -> Elin World [OpenSSLError] a)
+               -> Elin World [OpenSSLError] a
+withPrivateKeyE ctx alg use = openssl (withPrivateKey ctx alg (asF1 . use))
+
+||| Scope an independent public-only key with typed exception handling.
+export
+withPublicKeyE : PrivateKey alg
+              -> (PublicKey alg -> Elin World [OpenSSLError] a)
+              -> Elin World [OpenSSLError] a
+withPublicKeyE key use = openssl (withPublicKey key (asF1 . use))
+
+
+||| Scope an imported public key with typed exception handling.
+export
+withImportedPublicKeyE : {n : Nat} -> LibraryContext World
+                      -> (alg : KeyAlgorithm) -> CArray World n Bits8
+                      -> Bits64
+                      -> (PublicKey alg -> Elin World [OpenSSLError] a)
+                      -> Elin World [OpenSSLError] a
+withImportedPublicKeyE ctx alg der len use =
+  openssl (withImportedPublicKey ctx alg der len (asF1 . use))

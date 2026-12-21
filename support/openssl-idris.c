@@ -9,6 +9,8 @@
 #include <stdlib.h>
 
 #include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
 #include <openssl/kdf.h>
 #include <openssl/core_names.h>
 #include <openssl/params.h>
@@ -32,7 +34,7 @@ uint64_t idris_openssl_init(void) {
     ERR_clear_error();
     return 0;
 }
-uint32_t idris_openssl_abi(void) { return 4; }
+uint32_t idris_openssl_abi(void) { return 5; }
 const char *idris_openssl_version(void) {
     return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -100,6 +102,7 @@ typedef struct {
 typedef struct {
     uint64_t status;
     void *value;
+    uint64_t number;
     error_frame *errors;
     size_t count;
     int incomplete;
@@ -630,4 +633,364 @@ void *idris_openssl_kdf(void *ctx, int kind, const char *digest,
     EVP_KDF_free(kdf);
     ERR_clear_error();
     return res;
+}
+
+/* EVP_PKEY resources. Public handles contain only public material;
+ * the owning context must outlive every handle. */
+typedef struct {
+    OSSL_LIB_CTX *ctx;
+    EVP_PKEY *key;
+    int kind;
+    int private_key;
+} pkey_handle;
+
+typedef struct {
+    const char *name;
+    const char *group;
+    unsigned int bits;
+    const char *digest;
+    size_t agreement;
+    size_t kem;
+} pkey_spec;
+
+static const pkey_spec pkey_specs[] = {
+    {"RSA", NULL, 2048, "SHA256", 0, 0},
+    {"RSA", NULL, 3072, "SHA384", 0, 0},
+    {"RSA", NULL, 4096, "SHA512", 0, 0},
+    {"EC", "prime256v1", 0, "SHA256", 32, 0},
+    {"EC", "secp384r1", 0, "SHA384", 48, 0},
+    {"EC", "secp521r1", 0, "SHA512", 66, 0},
+    {"ED25519", NULL, 0, NULL, 0, 0},
+    {"ED448", NULL, 0, NULL, 0, 0},
+    {"X25519", NULL, 0, NULL, 32, 0},
+    {"X448", NULL, 0, NULL, 56, 0},
+    {"ML-DSA-44", NULL, 0, NULL, 0, 0},
+    {"ML-DSA-65", NULL, 0, NULL, 0, 0},
+    {"ML-DSA-87", NULL, 0, NULL, 0, 0},
+    {"ML-KEM-512", NULL, 0, NULL, 0, 768},
+    {"ML-KEM-768", NULL, 0, NULL, 0, 1088},
+    {"ML-KEM-1024", NULL, 0, NULL, 0, 1568}
+};
+
+static const pkey_spec *key_spec(int kind) {
+    return kind >= 0 && (size_t)kind < sizeof pkey_specs / sizeof *pkey_specs
+        ? &pkey_specs[kind] : NULL;
+}
+
+uint64_t idris_openssl_result_number(const void *p) {
+    const allocation_result *r = p;
+    return r ? r->number : 0;
+}
+
+static void store_key(allocation_result *r, OSSL_LIB_CTX *ctx,
+                      EVP_PKEY *key, int kind, int private_key) {
+    if (!key) { capture(r); return; }
+    pkey_handle *h = OPENSSL_malloc(sizeof *h);
+    if (!h) {
+        capture(r);
+        EVP_PKEY_free(key);
+        return;
+    }
+    *h = (pkey_handle){ctx, key, kind, private_key};
+    r->value = h;
+}
+
+void idris_openssl_pkey_free(void *p) {
+    pkey_handle *h = p;
+    if (h) {
+        EVP_PKEY_free(h->key);
+        OPENSSL_free(h);
+    }
+}
+
+void *idris_openssl_pkey_generate(void *ctx, int kind) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    const pkey_spec *s = key_spec(kind);
+    if (!ctx || !s) { r->status = 1; return r; }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(ctx, s->name, NULL);
+    EVP_PKEY *key = NULL;
+    OSSL_PARAM params[2];
+    unsigned int bits = s->bits;
+    if (bits)
+        params[0] = OSSL_PARAM_construct_uint(OSSL_PKEY_PARAM_BITS, &bits);
+    else if (s->group)
+        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME,
+                                                     (char *)s->group, 0);
+    else params[0] = OSSL_PARAM_construct_end();
+    params[1] = OSSL_PARAM_construct_end();
+    if (!c || EVP_PKEY_keygen_init(c) != 1 ||
+        EVP_PKEY_CTX_set_params(c, params) != 1 ||
+        EVP_PKEY_generate(c, &key) != 1) {
+        capture(r);
+        EVP_PKEY_free(key);
+    } else store_key(r, ctx, key, kind, 1);
+    EVP_PKEY_CTX_free(c);
+    ERR_clear_error();
+    return r;
+}
+
+/* SPKI decoding checks the complete input, algorithm and named curve. */
+static int key_matches(EVP_PKEY *key, int kind) {
+    const pkey_spec *s = key_spec(kind);
+    if (!s || !EVP_PKEY_is_a(key, s->name)) return 0;
+    if (s->bits && EVP_PKEY_get_bits(key) != (int)s->bits) return 0;
+    if (s->group) {
+        char group[80];
+        if (!EVP_PKEY_get_group_name(key, group, sizeof group, NULL) ||
+            OBJ_txt2nid(group) != OBJ_txt2nid(s->group)) return 0;
+    }
+    return 1;
+}
+
+static void decode_public(allocation_result *r, OSSL_LIB_CTX *ctx, int kind,
+                          const unsigned char *der, size_t n) {
+    const unsigned char *p = der;
+    EVP_PKEY *key = d2i_PUBKEY_ex(NULL, &p, (long)n, ctx, NULL);
+    if (!key) { capture(r); return; }
+    if (p != der + n || !key_matches(key, kind)) {
+        r->status = 1;
+        EVP_PKEY_free(key);
+        return;
+    }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(ctx, key, NULL);
+    if (!c || EVP_PKEY_public_check(c) != 1) {
+        capture(r);
+        EVP_PKEY_free(key);
+    } else store_key(r, ctx, key, kind, 0);
+    EVP_PKEY_CTX_free(c);
+}
+
+void *idris_openssl_pkey_public(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || !h->private_key) { r->status = 1; return r; }
+    unsigned char *der = NULL;
+    int n = i2d_PUBKEY(h->key, &der);
+    if (n <= 0) capture(r);
+    else decode_public(r, h->ctx, h->kind, der, (size_t)n);
+    OPENSSL_free(der);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_pkey_import(void *ctx, int kind, const void *der,
+                               uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx || !key_spec(kind) || !n || n > LONG_MAX ||
+        !buffer_ok(der, n)) { r->status = 1; return r; }
+    decode_public(r, ctx, kind, der, (size_t)n);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_pkey_export(void *p, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || h->private_key || !buffer_ok(out, cap)) {
+        r->status = 1; return r;
+    }
+    unsigned char *der = NULL;
+    int n = i2d_PUBKEY(h->key, &der);
+    if (n <= 0) capture(r);
+    else if ((uint64_t)n > cap) r->status = 1;
+    else {
+        memcpy(out, der, (size_t)n);
+        r->number = (uint64_t)n;
+    }
+    OPENSSL_free(der);
+    ERR_clear_error();
+    return r;
+}
+
+static int signature_key(int kind) {
+    return (kind >= 0 && kind <= 7) || (kind >= 10 && kind <= 12);
+}
+
+static int signature_init(EVP_MD_CTX *m, pkey_handle *h, int sign) {
+    EVP_PKEY_CTX *c = NULL;
+    const char *digest = key_spec(h->kind)->digest;
+    int ok = sign
+        ? EVP_DigestSignInit_ex(m, &c, digest, h->ctx, NULL, h->key, NULL)
+        : EVP_DigestVerifyInit_ex(m, &c, digest, h->ctx, NULL, h->key, NULL);
+    if (ok != 1) return 0;
+    if (h->kind <= 2)
+        return EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PSS_PADDING) == 1 &&
+               EVP_PKEY_CTX_set_rsa_mgf1_md_name(c, digest, NULL) == 1 &&
+               EVP_PKEY_CTX_set_rsa_pss_saltlen(c, RSA_PSS_SALTLEN_DIGEST) == 1;
+    return 1;
+}
+
+void *idris_openssl_pkey_sign(void *p, const void *msg, uint64_t n,
+                             void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || !h->private_key || !signature_key(h->kind) ||
+        !buffer_ok(msg, n) || !buffer_ok(out, cap)) {
+        r->status = 1; return r;
+    }
+    const unsigned char empty = 0;
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    unsigned char *tmp = NULL;
+    size_t len = 0;
+    if (!m || !signature_init(m, h, 1) ||
+        EVP_DigestSign(m, NULL, &len, n ? msg : &empty, (size_t)n) != 1 ||
+        !len) goto fail;
+    tmp = OPENSSL_malloc(len);
+    if (!tmp || EVP_DigestSign(m, tmp, &len, n ? msg : &empty, (size_t)n) != 1)
+        goto fail;
+    if (len > cap) r->status = 1;
+    else {
+        memcpy(out, tmp, len);
+        r->number = len;
+    }
+    goto done;
+fail:
+    capture(r);
+done:
+    OPENSSL_free(tmp);
+    EVP_MD_CTX_free(m);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_pkey_verify(void *p, const void *msg, uint64_t n,
+                               const void *sig, uint64_t len) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || h->private_key || !signature_key(h->kind) ||
+        !buffer_ok(msg, n) || !len || !buffer_ok(sig, len)) {
+        r->status = 1; return r;
+    }
+    const unsigned char empty = 0;
+    EVP_MD_CTX *m = EVP_MD_CTX_new();
+    if (!m || !signature_init(m, h, 0)) capture(r);
+    else {
+        int ok = EVP_DigestVerify(m, sig, (size_t)len,
+                                  n ? msg : &empty, (size_t)n);
+        if (ok < 0) capture(r);
+        else r->number = (uint64_t)(ok == 1);
+    }
+    EVP_MD_CTX_free(m);
+    ERR_clear_error();
+    return r;
+}
+
+/* Secret scratch mirrors the destination's secure-heap allocation policy. */
+static unsigned char *pkey_scratch(void *out, size_t n) {
+    if (!CRYPTO_secure_allocated(out)) return OPENSSL_malloc(n);
+    unsigned char *p = OPENSSL_secure_malloc(n);
+    if (p && !CRYPTO_secure_allocated(p)) {
+        OPENSSL_clear_free(p, n);
+        return NULL;
+    }
+    return p;
+}
+
+static void free_scratch(void *p, size_t n) {
+    if (CRYPTO_secure_allocated(p)) OPENSSL_secure_clear_free(p, n);
+    else OPENSSL_clear_free(p, n);
+}
+
+void *idris_openssl_pkey_derive(void *p, void *peer, void *out, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p, *q = peer;
+    if (!h || !q || !h->private_key || q->private_key ||
+        h->kind != q->kind || h->ctx != q->ctx || !out ||
+        !n || n != key_spec(h->kind)->agreement) {
+        r->status = 1; return r;
+    }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(h->ctx, h->key, NULL);
+    unsigned char *tmp = pkey_scratch(out, (size_t)n);
+    size_t len = (size_t)n;
+    if (!c || !tmp || EVP_PKEY_derive_init(c) != 1 ||
+        EVP_PKEY_derive_set_peer(c, q->key) != 1 ||
+        EVP_PKEY_derive(c, tmp, &len) != 1 || len != n) capture(r);
+    else memcpy(out, tmp, len);
+    free_scratch(tmp, (size_t)n);
+    EVP_PKEY_CTX_free(c);
+    ERR_clear_error();
+    return r;
+}
+
+/* ML-KEM has a 32-byte shared secret and a parameter-set-specific
+ * ciphertext length. Invalid ciphertexts can implicitly reject. */
+void *idris_openssl_pkey_kem(void *p, int enc, void *cipher,
+                            uint64_t n, void *out) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || (enc != 0 && enc != 1) || h->private_key == enc ||
+        !n || n != key_spec(h->kind)->kem || !cipher || !out) {
+        r->status = 1; return r;
+    }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(h->ctx, h->key, NULL);
+    unsigned char *tmp = pkey_scratch(out, 32);
+    unsigned char *ct = enc ? OPENSSL_malloc((size_t)n) : NULL;
+    size_t len = 32, ctlen = (size_t)n;
+    if (!c || !tmp || (enc && !ct)) goto fail;
+    if (enc) {
+        if (EVP_PKEY_encapsulate_init(c, NULL) != 1 ||
+            EVP_PKEY_encapsulate(c, ct, &ctlen, tmp, &len) != 1 ||
+            ctlen != n || len != 32) goto fail;
+        memcpy(cipher, ct, ctlen);
+    } else if (EVP_PKEY_decapsulate_init(c, NULL) != 1 ||
+               EVP_PKEY_decapsulate(c, tmp, &len, cipher, (size_t)n) != 1 ||
+               len != 32) goto fail;
+    memcpy(out, tmp, 32);
+    goto done;
+fail:
+    capture(r);
+done:
+    free_scratch(tmp, 32);
+    OPENSSL_free(ct);
+    EVP_PKEY_CTX_free(c);
+    ERR_clear_error();
+    return r;
+}
+
+/* RSA-OAEP with SHA-256, MGF1 SHA-256, and an empty label.
+ * The modulus-sized ciphertext and exact plaintext length are checked. */
+void *idris_openssl_pkey_oaep(void *p, int enc, void *plain, uint64_t n,
+                             void *cipher, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || h->kind < 0 || h->kind > 2 || (enc != 0 && enc != 1) ||
+        h->private_key == enc || cap != key_spec(h->kind)->bits / 8 ||
+        !cipher || !plain || !n || n > cap - 66) {
+        r->status = 1; return r;
+    }
+    EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(h->ctx, h->key, NULL);
+    unsigned char *tmp = enc ? OPENSSL_malloc((size_t)cap)
+                             : pkey_scratch(plain, (size_t)cap);
+    size_t len = (size_t)cap;
+    if (!c || !tmp ||
+        (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) != 1 ||
+        EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_OAEP_PADDING) != 1 ||
+        EVP_PKEY_CTX_set_rsa_oaep_md_name(c, "SHA256", NULL) != 1 ||
+        EVP_PKEY_CTX_set_rsa_mgf1_md_name(c, "SHA256", NULL) != 1) goto fail;
+    if (enc) {
+        if (EVP_PKEY_encrypt(c, tmp, &len, plain, (size_t)n) != 1 ||
+            len != cap) goto fail;
+        memcpy(cipher, tmp, len);
+    } else {
+        if (EVP_PKEY_decrypt(c, tmp, &len, cipher, (size_t)cap) != 1 ||
+            len != n) goto fail;
+        memcpy(plain, tmp, len);
+    }
+    goto done;
+fail:
+    capture(r);
+done:
+    free_scratch(tmp, (size_t)cap);
+    EVP_PKEY_CTX_free(c);
+    ERR_clear_error();
+    return r;
 }

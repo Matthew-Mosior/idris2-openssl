@@ -54,6 +54,10 @@ Chez executable application directory.
 - Incremental SHA-2, SHA-3, SHAKE and message authentication.
 - AES-GCM and ChaCha20-Poly1305 authenticated encryption.
 - HKDF, PBKDF2, scrypt and Argon2id key derivation.
+- Scoped RSA, elliptic curve, EdDSA, XDH and post-quantum keys.
+- RSA-PSS, ECDSA, EdDSA and ML-DSA signatures.
+- RSA-OAEP secret encryption, ECDH/XDH and ML-KEM.
+- Public-only key import/export using DER SubjectPublicKeyInfo.
 
 ## Architecture
 
@@ -66,7 +70,7 @@ flowchart TD
     C --> D
     C --> F[Internal.Resource]
     B --> F
-    A --> M[Digest / MAC / Cipher / KDF]
+    A --> M[Digest / MAC / Cipher / KDF / PKey]
     M --> F
     M --> D
     A --> K[Scope]
@@ -100,6 +104,8 @@ The shim is responsible for:
 - Provider acquisition, release and availability probing.
 - Capture of thread-local OpenSSL error stacks and their metadata.
 - EVP digest, MAC, authenticated cipher and KDF operations.
+- EVP_PKEY generation, public key validation, signature operations,
+  RSA-OAEP encryption, key agreement and encapsulation.
 - Transfer of native allocation results across the FFI boundary.
 
 ```mermaid
@@ -233,9 +239,16 @@ handles are rejected by the safe API.
 | `Crypto.OpenSSL.Cipher` | `AEAD`, `encryptAEAD`, `decryptAEAD` |
 | `Crypto.OpenSSL.KDF` | `KDFDigest`, `KDFAlgorithm`, `deriveKey` |
 | | `hkdf`, `pbkdf2`, `scrypt`, `argon2id` |
+| `Crypto.OpenSSL.PKey` | `KeyAlgorithm`, `PrivateKey`, `PublicKey` |
+| | `withPrivateKey`, `withPublicKey`, `withImportedPublicKey` |
+| | `exportPublicKey`, `SignatureAlgorithm`, `signatureCapacity` |
+| | `sign`, `verify`, `Agreement`, `deriveSharedSecret` |
+| | `KEM`, `encapsulate`, `decapsulate` |
+| | `OAEP`, `encryptOAEP`, `decryptOAEP` |
 | `System.OpenSSL.Scope` | `openssl`, `withContextE`, `withProviderE` |
 | | `withSecretE` |
 | | `withDigestE`, `withMACE` |
+| | `withPrivateKeyE`, `withPublicKeyE`, `withImportedPublicKeyE` |
 | `System.OpenSSL.Prim` | Raw, unsafe C FFI |
 
 ### Random byte generation
@@ -450,7 +463,7 @@ failures. Diagnostic text is not included in default error rendering:
 indiscriminately. Once copied into Idris2 strings it cannot be reliably
 scrubbed. The C snapshot is released after extraction.
 
-The native shim ABI is now 3. Legacy raw scalar-returning entry points
+The native shim ABI is now 5. Legacy raw scalar-returning entry points
 still report only the first error code, high-level operations use the
 new result-returning variants.
 
@@ -463,7 +476,7 @@ snapshots. The selected provider must implement the requested algorithm.
 ```mermaid
 flowchart TD
     A[Crypto.OpenSSL] --> B[Digest / MAC]
-    A --> C[Cipher / KDF]
+    A --> C[Cipher / KDF / PKey]
     B --> D[Internal.Resource / ref1]
     B --> E[System.OpenSSL.Prim]
     C --> E
@@ -474,6 +487,7 @@ flowchart TD
     G --> I[EVP_MAC / EVP_MAC_CTX]
     G --> J[EVP_CIPHER / EVP_CIPHER_CTX]
     G --> K[EVP_KDF / EVP_KDF_CTX]
+    G --> P[EVP_PKEY / EVP_PKEY_CTX]
 ```
 
 #### Message digests
@@ -565,6 +579,143 @@ runtime in the native context, the type indices enforce buffer lengths,
 not compile-time consumption of a context. Arbitrary runtime exceptions
 and asynchronous cancellation are not guaranteed to release resources.
 
+### Asymmetric cryptography
+
+The `Crypto.OpenSSL.PKey` module wraps provider-managed `EVP_PKEY`
+objects. The private and public types are opaque and indexed by
+`KeyAlgorithm`. The capability types restrict signing, encryption,
+agreement and encapsulation to compatible keys, while their length
+indices enforce fixed ciphertext and shared-secret sizes.
+
+| Key algorithm | Operations |
+| --- | --- |
+| RSA-2048/3072/4096 | RSA-PSS, RSA-OAEP |
+| P-256/P-384/P-521 | ECDSA, ECDH |
+| Ed25519/Ed448 | Pure EdDSA |
+| X25519/X448 | XDH |
+| ML-DSA-44/65/87 | Pure ML-DSA |
+| ML-KEM-512/768/1024 | Encapsulation and decapsulation |
+
+#### Key management
+
+`withPrivateKey` generates a key pair inside an explicit library
+context. `withPublicKey` constructs a separate public-only native key
+from it. Both use the same liveness and typed-failure cleanup model as
+the digest and MAC scopes. The corresponding Elin scopes also release
+keys on typed exceptions.
+
+```mermaid
+flowchart TD
+    A[LibraryContext] --> B[withPrivateKey]
+    B --> C[EVP_PKEY key pair]
+    B --> D[withPublicKey]
+    D --> E[Public-only EVP_PKEY]
+    E --> F[Verify / encrypt / encapsulate]
+    C --> G[Sign / decrypt / derive / decapsulate]
+    D --> H[Free public key]
+    H --> I[Free private key]
+    I --> J[Free library context]
+```
+
+`exportPublicKey` writes DER SubjectPublicKeyInfo and returns the actual
+byte count. `withImportedPublicKey` takes a buffer and its populated
+prefix length, checks that the entire prefix decodes, verifies the
+requested algorithm and parameter set, and invokes OpenSSL's public key
+validation. This allows public keys received from a peer to be imported
+into the local library context. Import does not authenticate the peer.
+An 8192-byte destination is sufficient for the supported standard
+public key encodings, including ML-DSA and ML-KEM.
+
+Private key serialization, PEM, certificate handling and trust
+validation are not exposed yet. Private keys reside in provider-managed
+memory, they are released with `EVP_PKEY_free`, but that does not
+guarantee that all provider-internal key material uses the secure heap.
+
+#### Signatures
+
+`sign` takes a signing capability, a matching private key and a
+complete message (`CArray` or `CArrayS`). It writes into a public
+array and returns the occupied byte count. `signatureCapacity` provides
+sufficient destination space. ECDSA signatures are variable-length DER
+values, so pass the returned count to `verify`. Unused destination
+bytes are not part of the signature.
+
+The RSA-PSS policy uses SHA-256, SHA-384 and SHA-512 for RSA-2048,
+RSA-3072 and RSA-4096 respectively, with a salt equal to the digest
+length and matching MGF1. ECDSA uses the corresponding SHA-2 digest
+for each curve. EdDSA and ML-DSA sign the complete message directly
+without an application-supplied digest. Verification returns
+`Right False` for a signature mismatch reported by OpenSSL, and
+`Left` for malformed parameters or native operational errors.
+
+```idris
+import Crypto.OpenSSL
+import Data.C.Array
+
+signed : {m : Nat} -> CArray World m Bits8
+      -> CArray World 64 Bits8 -> F1 World (Either OpenSSLError Bool)
+signed msg sig = withContext $ \ctx =>
+  withPrivateKey ctx Ed25519 $ \key =>
+    withPublicKey key $ \pub, t =>
+      let res # t := sign EdDSA25519 key msg sig t
+       in case res of
+            Left e => Left e # t
+            Right n => verify EdDSA25519 pub msg sig n t
+```
+
+#### RSA-OAEP
+
+The `OAEP` capability indexes the ciphertext by the RSA modulus size
+(256, 384 or 512 bytes). SHA-256 and MGF1-SHA-256 are fixed, with an
+empty label. The plaintext must be a nonempty managed secret no larger
+than the modulus size minus 66 bytes. `decryptOAEP` requires the
+expected exact plaintext length. Failed decryption does not change the
+destination. Do not expose detailed decryption errors to untrusted
+peers or use this API as a remote decryption oracle.
+
+#### Key agreement
+
+`Agreement alg n` encodes the exact shared secret size: 32, 48 and
+66 bytes for the three ECDH curves, or 32 and 56 bytes for X25519 and
+X448. `deriveSharedSecret` accepts a private key and a matching public
+key in the same explicit context, and writes to `SecretBuffer n`.
+
+This is raw, unauthenticated agreement. A protocol must authenticate
+the peer keys, bind the protocol transcript and use a suitable KDF
+(e.g. HKDF) before using the result as a session key.
+
+#### Post-quantum key encapsulation
+
+`KEM alg n` fixes ML-KEM ciphertext lengths at 768, 1088 and 1568
+bytes for ML-KEM-512, ML-KEM-768 and ML-KEM-1024 respectively.
+`encapsulate` uses the recipient's public key to produce a ciphertext
+and a 32-byte managed secret. `decapsulate` derives the corresponding
+secret with the recipient's private key.
+
+```mermaid
+sequenceDiagram
+    participant S as Sender
+    participant R as Recipient
+    R->>S: Public key
+    Note over S: Encapsulate -> ciphertext + secret
+    S->>R: Ciphertext
+    Note over R: Decapsulate -> secret
+```
+
+ML-KEM uses implicit rejection for invalid same-length ciphertexts:
+a successful decapsulation can return a different secret rather than
+an error. Applications need protocol-level key confirmation and peer
+authentication. ML-KEM and ML-DSA availability depends on the active
+OpenSSL provider. Hybrid KEMs and SLH-DSA are not exposed.
+
+Agreement, RSA-OAEP decryption and ML-KEM use cleared native scratch
+memory and commit outputs only on success. When the destination is a
+secure allocation, secret scratch storage also uses the secure heap
+without ordinary-memory fallback. Provider-internal storage is not
+controlled by this policy. Operations are synchronous and managed
+scopes remain sequential, with the same cancellation limitations as
+other EVP operations.
+
 ### Limitations
 
 Managed resources are currently intended for sequential computations
@@ -610,4 +761,9 @@ and unchanged output on failed authentication or derivation.
 
 Idris2 integration tests exercise the digest API, escaped digest
 handles, MAC verification, authenticated encryption and managed
-HKDF output.
+HKDF output.  These tests also cover all supported key parameter sets, public-key
+DER round trips and rejection, an RFC 8032 Ed25519 verification vector,
+signatures and wrong-key verification,
+RSA-OAEP, ECDH/XDH, ML-KEM implicit rejection, failed-output preservation
+and secure-heap scratch cleanup. Idris2 tests exercise Ed25519, escaped
+key rejection, typed key-scope failure, RSA-OAEP, X25519 and ML-KEM.

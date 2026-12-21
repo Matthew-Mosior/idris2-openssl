@@ -104,3 +104,13 @@ statusResult act t =
       rc # t := resultStatus p t
       () # t := ffi (prim__resultFree p) t
    in rc # t
+
+||| Consume a result with a scalar value and a captured native status.
+export
+numberResult : PrimIO AnyPtr -> F1 World (Either OpenSSLError Bits64)
+numberResult act t =
+  let p # t := ffi act t
+      rc # t := resultStatus p t
+      v # t := ffi (prim__resultNumber p) t
+      () # t := ffi (prim__resultFree p) t
+   in map (const v) rc # t

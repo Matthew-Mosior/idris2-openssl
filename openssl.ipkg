@@ -13,6 +13,7 @@ modules    = Crypto.OpenSSL
            , Crypto.OpenSSL.MAC
            , Crypto.OpenSSL.Cipher
            , Crypto.OpenSSL.KDF
+           , Crypto.OpenSSL.PKey
            , Crypto.OpenSSL.Memory
            , Crypto.OpenSSL.Random
            , Crypto.OpenSSL.Secret

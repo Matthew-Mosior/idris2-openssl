@@ -51,4 +51,17 @@ void *idris_openssl_mac_update(void *, const void *, uint64_t);
 void *idris_openssl_mac_final(void *, void *, uint64_t);
 void *idris_openssl_aead(void *, int, const char *, const void *, uint64_t, const void *, const void *, uint64_t, const void *, uint64_t, void *, void *);
 void *idris_openssl_kdf(void *, int, const char *, const void *, uint64_t, const void *, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, void *, uint64_t);
+/* Managed EVP_PKEY and scalar results. */
+uint64_t idris_openssl_result_number(const void *);
+void *idris_openssl_pkey_generate(void *, int);
+void idris_openssl_pkey_free(void *);
+void *idris_openssl_pkey_public(void *);
+void *idris_openssl_pkey_import(void *, int, const void *, uint64_t);
+void *idris_openssl_pkey_export(void *, void *, uint64_t);
+void *idris_openssl_pkey_sign(void *, const void *, uint64_t, void *, uint64_t);
+void *idris_openssl_pkey_verify(void *, const void *, uint64_t, const void *,
+                               uint64_t);
+void *idris_openssl_pkey_derive(void *, void *, void *, uint64_t);
+void *idris_openssl_pkey_kem(void *, int, void *, uint64_t, void *);
+void *idris_openssl_pkey_oaep(void *, int, void *, uint64_t, void *, uint64_t);
 #endif

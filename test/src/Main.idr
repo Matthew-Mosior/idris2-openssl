@@ -161,10 +161,122 @@ phase2KDFChecks t =
           Right True => True
           _ => False)] # t
 
+isTrueResult : Either OpenSSLError Bool -> Bool
+isTrueResult (Right True) = True
+isTrueResult _ = False
+
+checkClosedKey : Either OpenSSLError (PrivateKey Ed25519) -> F1 World Bool
+checkClosedKey (Left _) t = False # t
+checkClosedKey (Right key) t =
+  let result # t := withPublicKey key (\_, t => Right () # t) t
+   in case result of
+        Left ResourceClosed => True # t
+        _ => False # t
+
+||| Verify key invalidation independently of enclosing context closure.
+phase3ClosedChecks : F1 World (Either OpenSSLError Bool)
+phase3ClosedChecks = withContext $ \ctx, t =>
+  let escaped # t := withPrivateKey ctx Ed25519 (\key, t => Right key # t) t
+      closed # t := checkClosedKey escaped t
+   in Right closed # t
+
+||| Exercise RSA-OAEP with managed plaintext and exact-length output.
+phase3OAEPChecks : F1 World Bool
+phase3OAEPChecks t =
+  let ct # t := the (F1 World (CArray World 256 Bits8)) (calloc1 Bits8 256) t
+      result # t := withContext (\ctx =>
+        withPrivateKey ctx RSA2048 $ \key =>
+          withPublicKey key $ \pub =>
+            withSecret 32 ClearedMemory $ \x =>
+              withSecret 32 ClearedMemory $ \y, t =>
+                let random # t := randomSecret x t
+                    enc # t := encryptOAEP OAEP2048 pub x ct t
+                    dec # t := decryptOAEP OAEP2048 key ct y t
+                 in case (random, enc, dec) of
+                      (Right (), Right (), Right ()) => secretEqual x y t
+                      (Left e, _, _) => Left e # t
+                      (_, Left e, _) => Left e # t
+                      (_, _, Left e) => Left e # t) t
+      () # t := free1 ct t
+   in isTrueResult result # t
+
+||| Exercise variable-length signature and public-key DER APIs.
+phase3SignChecks : F1 World (List (String, Bool))
+phase3SignChecks t =
+  let msg # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
+      sig # t := the (F1 World (CArray World 64 Bits8)) (calloc1 Bits8 64) t
+      der # t := the (F1 World (CArray World 128 Bits8)) (calloc1 Bits8 128) t
+      result # t := withContext (\ctx =>
+        withPrivateKey ctx Ed25519 $ \key =>
+          withPublicKey key $ \pub, t =>
+            let sr # t := sign EdDSA25519 key msg sig t
+                dr # t := exportPublicKey pub der t
+             in case (sr, dr) of
+                  (Right sl, Right dl) =>
+                    withImportedPublicKey ctx Ed25519 der dl (\peer, t =>
+                      let yes # t := verify EdDSA25519 peer msg sig sl t
+                          () # t := Data.C.Array.set msg FZ 1 t
+                          no # t := verify EdDSA25519 peer msg sig sl t
+                       in case (yes, no) of
+                            (Right True, Right False) => Right (sl == 64) # t
+                            _ => Right False # t) t
+                  (Left e, _) => Left e # t
+                  (_, Left e) => Left e # t) t
+      escaped # t := withContext (\ctx =>
+        withPrivateKey ctx Ed25519 (\key, t => Right key # t)) t
+      closed # t := checkClosedKey escaped t
+      () # t := free1 msg t
+      () # t := free1 sig t
+      () # t := free1 der t
+   in [("Ed25519 signing and DER import", isTrueResult result),
+       ("escaped private key rejected", closed)] # t
+
+||| Both peers must derive the same managed secret.
+phase3AgreementChecks : F1 World (Either OpenSSLError Bool)
+phase3AgreementChecks = withContext $ \ctx =>
+  withPrivateKey ctx X25519 $ \a =>
+    withPrivateKey ctx X25519 $ \b =>
+      withPublicKey a $ \ap =>
+        withPublicKey b $ \bp =>
+          withSecret 32 ClearedMemory $ \x =>
+            withSecret 32 ClearedMemory $ \y, t =>
+              let ra # t := deriveSharedSecret XDH25519 a bp x t
+                  rb # t := deriveSharedSecret XDH25519 b ap y t
+               in case (ra, rb) of
+                    (Right (), Right ()) => secretEqual x y t
+                    (Left e, _) => Left e # t
+                    (_, Left e) => Left e # t
+
+||| Exercise post-quantum encapsulation and implicit rejection.
+phase3KEMChecks : F1 World Bool
+phase3KEMChecks t =
+  let ct # t := the (F1 World (CArray World 1088 Bits8)) (calloc1 Bits8 1088) t
+      result # t := withContext (\ctx =>
+        withPrivateKey ctx MLKEM768 $ \key =>
+          withPublicKey key $ \pub =>
+            withSecret 32 ClearedMemory $ \x =>
+              withSecret 32 ClearedMemory $ \y, t =>
+                let a # t := encapsulate MLKEM_768 pub ct x t
+                    b # t := decapsulate MLKEM_768 key ct y t
+                 in case (a, b) of
+                      (Right (), Right ()) =>
+                        let eq # t := secretEqual x y t
+                            v # t := Data.C.Array.get ct FZ t
+                            () # t := Data.C.Array.set ct FZ (v + 1) t
+                            bad # t := decapsulate MLKEM_768 key ct y t
+                            neq # t := secretEqual x y t
+                         in case (eq, bad, neq) of
+                              (Right True, Right (), Right False) => Right True # t
+                              _ => Right False # t
+                      (Left e, _) => Left e # t
+                      (_, Left e) => Left e # t) t
+      () # t := free1 ct t
+   in isTrueResult result # t
+
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))
-  check "ABI version" (!(abiVersion) == 4)
+  check "ABI version" (!(abiVersion) == 5)
   putStrLn !(version)
   check "default provider" (isSuccess !(probeProvider "default"))
   check "invalid provider" (not (isSuccess !(probeProvider "")))
@@ -237,4 +349,24 @@ main = do
   cs <- runIO phase2CipherChecks
   ks <- runIO phase2KDFChecks
   traverse_ (\(label, ok) => check label ok) (ds ++ ms ++ cs ++ ks)
+  ps <- runIO phase3SignChecks
+  traverse_ (\(label, ok) => check label ok) ps
+  check "X25519 shared secret" (isTrueResult !(runIO phase3AgreementChecks))
+  check "ML-KEM encapsulation" !(runIO phase3KEMChecks)
+  check "RSA-OAEP managed secret" !(runIO phase3OAEPChecks)
+  check "closed key in live context" (isTrueResult !(runIO phase3ClosedChecks))
+  savedKey <- runIO (ref1 (the (Maybe (PrivateKey Ed25519)) Nothing))
+  keyFailure <- runElinIO $ withContextE $ \ctx =>
+    withPrivateKeyE ctx Ed25519 $ \key => do
+      lift1 (write1 savedKey (Just key))
+      the (Elin World [OpenSSLError] ()) (throw InvalidArgument)
+  check "Elin key scope failure" (case keyFailure of
+    Left (Here InvalidArgument) => True
+    _ => False)
+  afterKeyFailure <- runIO (read1 savedKey)
+  case afterKeyFailure of
+    Nothing => check "Elin key callback executed" False
+    Just key => do
+      closed <- runIO (checkClosedKey (Right key))
+      check "Elin failure invalidated key" closed
   putStrLn "OpenSSL Idris2 smoke tests passed"

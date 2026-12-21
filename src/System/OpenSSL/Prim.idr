@@ -206,3 +206,59 @@ export
 prim__kdf : AnyPtr -> Int -> String -> AnyPtr -> Bits64 -> AnyPtr
          -> Bits64 -> AnyPtr -> Bits64 -> Bits64 -> Bits32 -> Bits32
          -> Bits64 -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Read a successful scalar result (length or verification flag).
+export
+%foreign "C:idris_openssl_result_number, openssl-idris"
+prim__resultNumber : AnyPtr -> PrimIO Bits64
+
+||| Generate a provider-managed key pair.
+export
+%foreign "C:idris_openssl_pkey_generate, openssl-idris"
+prim__pkeyGenerate : AnyPtr -> Int -> PrimIO AnyPtr
+
+||| Free a native key handle and its EVP_PKEY.
+export
+%foreign "C:idris_openssl_pkey_free, openssl-idris"
+prim__pkeyFree : AnyPtr -> PrimIO ()
+
+||| Create a separate public-only key.
+export
+%foreign "C:idris_openssl_pkey_public, openssl-idris"
+prim__pkeyPublic : AnyPtr -> PrimIO AnyPtr
+
+||| Decode a public SubjectPublicKeyInfo into the requested algorithm.
+export
+%foreign "C:idris_openssl_pkey_import, openssl-idris"
+prim__pkeyImport : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Encode public SubjectPublicKeyInfo; return bytes written.
+export
+%foreign "C:idris_openssl_pkey_export, openssl-idris"
+prim__pkeyExport : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Sign a complete message; return bytes written.
+export
+%foreign "C:idris_openssl_pkey_sign, openssl-idris"
+prim__pkeySign : AnyPtr -> AnyPtr -> Bits64 -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Verify a complete message against a signature.
+export
+%foreign "C:idris_openssl_pkey_verify, openssl-idris"
+prim__pkeyVerify : AnyPtr -> AnyPtr -> Bits64 -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Derive a fixed-length ECDH or XDH secret.
+export
+%foreign "C:idris_openssl_pkey_derive, openssl-idris"
+prim__pkeyDerive : AnyPtr -> AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Encapsulate or decapsulate an ML-KEM shared secret.
+export
+%foreign "C:idris_openssl_pkey_kem, openssl-idris"
+prim__pkeyKEM : AnyPtr -> Int -> AnyPtr -> Bits64 -> AnyPtr -> PrimIO AnyPtr
+
+||| RSA-OAEP encryption/decryption of a managed secret.
+export
+%foreign "C:idris_openssl_pkey_oaep, openssl-idris"
+prim__pkeyOAEP : AnyPtr -> Int -> AnyPtr -> Bits64 -> AnyPtr -> Bits64
+              -> PrimIO AnyPtr

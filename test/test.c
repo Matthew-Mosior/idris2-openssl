@@ -219,11 +219,152 @@ static void phase2_tests(void) {
     idris_openssl_context_free(ctx);
 }
 
+/* Managed public/private keys, actual signature lengths, and key exchange. */
+static uint64_t pkey_number(void *r) {
+    assert(r && idris_openssl_result_status(r) == 0);
+    uint64_t n = idris_openssl_result_number(r);
+    idris_openssl_result_free(r);
+    return n;
+}
+
+/* RFC 8032 section 7.1, TEST 1: Ed25519, empty message.
+ * The public key is wrapped in the RFC 8410 SPKI structure. */
+static void phase3_ed25519_vector(void *ctx) {
+    static const unsigned char der[] = {
+        0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00,
+        0xd7,0x5a,0x98,0x01,0x82,0xb1,0x0a,0xb7,0xd5,0x4b,0xfe,0xd3,
+        0xc9,0x64,0x07,0x3a,0x0e,0xe1,0x72,0xf3,0xda,0xa6,0x23,0x25,
+        0xaf,0x02,0x1a,0x68,0xf7,0x07,0x51,0x1a
+    };
+    unsigned char sig[] = {
+        0xe5,0x56,0x43,0x00,0xc3,0x60,0xac,0x72,0x90,0x86,0xe2,0xcc,
+        0x80,0x6e,0x82,0x8a,0x84,0x87,0x7f,0x1e,0xb8,0xe5,0xd9,0x74,
+        0xd8,0x73,0xe0,0x65,0x22,0x49,0x01,0x55,0x5f,0xb8,0x82,0x15,
+        0x90,0xa3,0x3b,0xac,0xc6,0x1e,0x39,0x70,0x1c,0xf9,0xb4,0x6b,
+        0xd2,0x5b,0xf5,0xf0,0x59,0x5b,0xbe,0x24,0x65,0x51,0x41,0x43,
+        0x8e,0x7a,0x10,0x0b
+    };
+    void *pub = phase2_value(idris_openssl_pkey_import(ctx, 6, der, sizeof der));
+    assert(pkey_number(idris_openssl_pkey_verify(pub, NULL, 0, sig,
+                                               sizeof sig)) == 1);
+    sig[0] ^= 1;
+    assert(pkey_number(idris_openssl_pkey_verify(pub, NULL, 0, sig,
+                                               sizeof sig)) == 0);
+    idris_openssl_pkey_free(pub);
+}
+
+static void phase3_tests(void) {
+    void *ctx = phase2_value(idris_openssl_context_new());
+    phase3_ed25519_vector(ctx);
+    unsigned char der[8192], sig[8192], out[66], other[66], ct[1568];
+    for (int kind = 0; kind < 16; ++kind) {
+        void *priv = phase2_value(idris_openssl_pkey_generate(ctx, kind));
+        void *pub = phase2_value(idris_openssl_pkey_public(priv));
+        uint64_t dn = pkey_number(idris_openssl_pkey_export(pub, der, sizeof der));
+        assert(dn > 0 && dn < sizeof der);
+        void *imported = phase2_value(idris_openssl_pkey_import(ctx, kind, der, dn));
+        phase2_fail(idris_openssl_pkey_import(ctx, (kind + 1) % 16, der, dn));
+        phase2_fail(idris_openssl_pkey_import(ctx, kind, der, dn + 1));
+        phase2_fail(idris_openssl_pkey_export(priv, der, sizeof der));
+        unsigned char small = 0xa5;
+        phase2_fail(idris_openssl_pkey_export(pub, &small, 1));
+        assert(small == 0xa5);
+        if (kind <= 7 || (kind >= 10 && kind <= 12)) {
+            uint64_t n = pkey_number(idris_openssl_pkey_sign(priv, "abc", 3,
+                                                            sig, sizeof sig));
+            assert(n > 0 && n <= sizeof sig);
+            assert(pkey_number(idris_openssl_pkey_verify(imported, "abc", 3,
+                                                        sig, n)) == 1);
+            assert(pkey_number(idris_openssl_pkey_verify(imported, "abd", 3,
+                                                        sig, n)) == 0);
+            void *wrongpriv = phase2_value(idris_openssl_pkey_generate(ctx, kind));
+            void *wrongpub = phase2_value(idris_openssl_pkey_public(wrongpriv));
+            assert(pkey_number(idris_openssl_pkey_verify(wrongpub, "abc", 3,
+                                                        sig, n)) == 0);
+            idris_openssl_pkey_free(wrongpub);
+            idris_openssl_pkey_free(wrongpriv);
+            phase2_fail(idris_openssl_pkey_sign(pub, "abc", 3, sig, sizeof sig));
+            phase2_fail(idris_openssl_pkey_sign(priv, "abc", 3, &small, 1));
+            assert(small == 0xa5);
+            assert(ERR_peek_error() == 0);
+            n = pkey_number(idris_openssl_pkey_sign(priv, NULL, 0, sig, sizeof sig));
+            assert(pkey_number(idris_openssl_pkey_verify(pub, NULL, 0, sig, n)));
+        }
+        size_t len = kind == 3 || kind == 8 ? 32 : kind == 4 ? 48 :
+                     kind == 5 ? 66 : kind == 9 ? 56 : 0;
+        if (len) {
+            void *peer = phase2_value(idris_openssl_pkey_generate(ctx, kind));
+            void *peerpub = phase2_value(idris_openssl_pkey_public(peer));
+            phase2_ok(idris_openssl_pkey_derive(priv, peerpub, out, len));
+            phase2_ok(idris_openssl_pkey_derive(peer, imported, other, len));
+            assert(memcmp(out, other, len) == 0);
+            memset(other, 0xa5, sizeof other);
+            phase2_fail(idris_openssl_pkey_derive(priv, peerpub, other, len-1));
+            for (size_t i = 0; i < sizeof other; ++i) assert(other[i] == 0xa5);
+            void *ctx2 = phase2_value(idris_openssl_context_new());
+            void *cross = phase2_value(idris_openssl_pkey_import(ctx2, kind, der, dn));
+            phase2_fail(idris_openssl_pkey_derive(priv, cross, other, len));
+            idris_openssl_pkey_free(cross);
+            idris_openssl_context_free(ctx2);
+            idris_openssl_pkey_free(peerpub);
+            idris_openssl_pkey_free(peer);
+        }
+        if (kind <= 2) {
+            size_t cn = kind == 0 ? 256 : kind == 1 ? 384 : 512;
+            memset(out, 0x42, 32);
+            phase2_ok(idris_openssl_pkey_oaep(imported, 1, out, 32, ct, cn));
+            phase2_ok(idris_openssl_pkey_oaep(priv, 0, other, 32, ct, cn));
+            assert(memcmp(out, other, 32) == 0);
+            memset(other, 0xa5, sizeof other);
+            phase2_fail(idris_openssl_pkey_oaep(priv, 0, other, 31, ct, cn));
+            for (size_t i = 0; i < sizeof other; ++i) assert(other[i] == 0xa5);
+            ct[0] ^= 1;
+            phase2_fail(idris_openssl_pkey_oaep(priv, 0, other, 32, ct, cn));
+            for (size_t i = 0; i < sizeof other; ++i) assert(other[i] == 0xa5);
+        }
+        if (kind >= 13) {
+            size_t cn = kind == 13 ? 768 : kind == 14 ? 1088 : 1568;
+            phase2_ok(idris_openssl_pkey_kem(imported, 1, ct, cn, out));
+            phase2_ok(idris_openssl_pkey_kem(priv, 0, ct, cn, other));
+            assert(memcmp(out, other, 32) == 0);
+            ct[0] ^= 1;
+            phase2_ok(idris_openssl_pkey_kem(priv, 0, ct, cn, other));
+            assert(memcmp(out, other, 32) != 0);
+            memset(other, 0xa5, sizeof other);
+            phase2_fail(idris_openssl_pkey_kem(priv, 0, ct, cn-1, other));
+            for (size_t i = 0; i < sizeof other; ++i) assert(other[i] == 0xa5);
+        }
+        idris_openssl_pkey_free(imported);
+        idris_openssl_pkey_free(pub);
+        idris_openssl_pkey_free(priv);
+    }
+    void *a = phase2_value(idris_openssl_pkey_generate(ctx, 8));
+    void *b = phase2_value(idris_openssl_pkey_generate(ctx, 8));
+    void *bp = phase2_value(idris_openssl_pkey_public(b));
+    void *init = idris_openssl_secure_init(65536, 32);
+    assert(idris_openssl_result_status(init) == 0 ||
+           idris_openssl_result_status(init) == 3);
+    idris_openssl_result_free(init);
+    void *secret = phase2_value(idris_openssl_secret_new(32, 1));
+    size_t used = CRYPTO_secure_used();
+    phase2_ok(idris_openssl_pkey_derive(a, bp, secret, 32));
+    assert(CRYPTO_secure_allocated(secret));
+    assert(CRYPTO_secure_used() == used);
+    idris_openssl_secret_free(secret, 32);
+    idris_openssl_pkey_free(bp);
+    idris_openssl_pkey_free(b);
+    idris_openssl_pkey_free(a);
+    assert(CRYPTO_secure_used() == 0);
+    assert(CRYPTO_secure_malloc_done() == 1);
+    idris_openssl_context_free(ctx);
+}
+
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 4);
+    assert(idris_openssl_abi() == 5);
     phase2_tests();
+    phase3_tests();
     assert(idris_openssl_version());
     assert(idris_openssl_random(a, sizeof a, 0) == 0);
     assert(idris_openssl_random(b, sizeof b, 1) == 0);
