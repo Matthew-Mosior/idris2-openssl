@@ -10,17 +10,22 @@ import System
 
 %default covering
 
+||| Report the label and terminate the test executable when a check fails.
+|||
 check : String -> Bool -> IO ()
 check label True = pure ()
 check label False = do
   putStrLn ("FAILED: " ++ label)
   exitFailure
 
+||| Recognize a successful OpenSSL operation returning unit.
+|||
 isSuccess : Either OpenSSLError () -> Bool
 isSuccess (Right ()) = True
 isSuccess _ = False
 
 ||| Exercise scrubbable arrays without transferring their ownership.
+|||
 arrayChecks : F1 World (List (String, Bool))
 arrayChecks t =
   let a # t := the (F1 World (CArrayS World 32 Bits8)) (calloc1 Bits8 32) t
@@ -49,14 +54,20 @@ arrayChecks t =
        ("scrubbable equality after cleanse", isTrue eq1),
        ("copy scrubbable array into secret", isTrue copied)] # t
   where
+    ||| Recognize a successful comparison that returned True.
+    |||
     isTrue : Either OpenSSLError Bool -> Bool
     isTrue (Right True) = True
     isTrue _ = False
 
+    ||| Recognize a successful comparison that returned False.
+    |||
     isFalse : Either OpenSSLError Bool -> Bool
     isFalse (Right False) = True
     isFalse _ = False
 
+||| Check that finalizing an escaped digest handle reports ResourceClosed.
+|||
 checkClosedDigest :
      Either OpenSSLError (DigestContext 32)
   -> CArray World 32 Bits8
@@ -69,6 +80,7 @@ checkClosedDigest (Right d) out t =
         _                   => False # t
 
 ||| Exercise the high-level digest API and escaped-handle rejection.
+|||
 phase2DigestChecks : F1 World (List (String, Bool))
 phase2DigestChecks t =
   let msg # t := the (F1 World (CArrayS World 3 Bits8)) (calloc1 Bits8 3) t
@@ -87,6 +99,7 @@ phase2DigestChecks t =
        ("escaped digest rejected", closed)] # t
 
 ||| Compare a computed tag with a matching and a tampered tag.
+|||
 phase2MACChecks : F1 World (List (String, Bool))
 phase2MACChecks t =
   let msg # t := the (F1 World (CArrayS World 3 Bits8)) (calloc1 Bits8 3) t
@@ -110,6 +123,7 @@ phase2MACChecks t =
           _ => False)] # t
 
 ||| Exercise AEAD authentication before writing caller-owned plaintext.
+|||
 phase2CipherChecks : F1 World (List (String, Bool))
 phase2CipherChecks t =
   let nonce # t := the (F1 World (CArray World 12 Bits8)) (calloc1 Bits8 12) t
@@ -144,6 +158,7 @@ phase2CipherChecks t =
           _ => False)] # t
 
 ||| Derive twice into separate managed buffers and compare the results.
+|||
 phase2KDFChecks : F1 World (List (String, Bool))
 phase2KDFChecks t =
   let salt # t := the (F1 World (CArray World 16 Bits8)) (calloc1 Bits8 16) t
@@ -162,10 +177,14 @@ phase2KDFChecks t =
           Right True => True
           _ => False)] # t
 
+||| Recognize an OpenSSL operation that successfully returned True.
+|||
 isTrueResult : Either OpenSSLError Bool -> Bool
 isTrueResult (Right True) = True
 isTrueResult _ = False
 
+||| Check that borrowing an escaped private key reports ResourceClosed.
+|||
 checkClosedKey : Either OpenSSLError (PrivateKey Ed25519) -> F1 World Bool
 checkClosedKey (Left _) t = False # t
 checkClosedKey (Right key) t =
@@ -175,6 +194,7 @@ checkClosedKey (Right key) t =
         _ => False # t
 
 ||| Verify key invalidation independently of enclosing context closure.
+|||
 phase3ClosedChecks : F1 World (Either OpenSSLError Bool)
 phase3ClosedChecks = withContext $ \ctx, t =>
   let escaped # t := withPrivateKey ctx Ed25519 (\key, t => Right key # t) t
@@ -182,6 +202,7 @@ phase3ClosedChecks = withContext $ \ctx, t =>
    in Right closed # t
 
 ||| Exercise RSA-OAEP with managed plaintext and exact-length output.
+|||
 phase3OAEPChecks : F1 World Bool
 phase3OAEPChecks t =
   let ct # t := the (F1 World (CArray World 256 Bits8)) (calloc1 Bits8 256) t
@@ -202,6 +223,7 @@ phase3OAEPChecks t =
    in isTrueResult result # t
 
 ||| Exercise variable-length signature and public-key DER APIs.
+|||
 phase3SignChecks : F1 World (List (String, Bool))
 phase3SignChecks t =
   let msg # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
@@ -233,6 +255,7 @@ phase3SignChecks t =
        ("escaped private key rejected", closed)] # t
 
 ||| Both peers must derive the same managed secret.
+|||
 phase3AgreementChecks : F1 World (Either OpenSSLError Bool)
 phase3AgreementChecks = withContext $ \ctx =>
   withPrivateKey ctx X25519 $ \a =>
@@ -249,6 +272,7 @@ phase3AgreementChecks = withContext $ \ctx =>
                     (_, Left e) => Left e # t
 
 ||| Exercise post-quantum encapsulation and implicit rejection.
+|||
 phase3KEMChecks : F1 World Bool
 phase3KEMChecks t =
   let ct # t := the (F1 World (CArray World 1088 Bits8)) (calloc1 Bits8 1088) t
@@ -275,6 +299,7 @@ phase3KEMChecks t =
    in isTrueResult result # t
 
 ||| Sign with an imported clear or encrypted PKCS#8 private key.
+|||
 phase4EncodingChecks : F1 World Bool
 phase4EncodingChecks t =
   let msg # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
@@ -305,15 +330,20 @@ phase4EncodingChecks t =
       () # t := free1 enc t
    in isTrueResult result # t
 
+||| Recognize a successful certificate verification result.
+|||
 verified : Either OpenSSLError ValidationResult -> Bool
 verified (Right Verified) = True
 verified _ = False
 
+||| Recognize a certificate verification rejection, not an operational error.
+|||
 rejected : Either OpenSSLError ValidationResult -> Bool
 rejected (Right (Rejected _ _)) = True
 rejected _ = False
 
 ||| Verify key liveness without allocating a second copy of the fixture.
+|||
 checkClosedCertificate : {n : Nat} -> LibraryContext World
                       -> CArray World n Bits8 -> Bits64
                       -> CArray World 32 Bits8
@@ -330,6 +360,7 @@ checkClosedCertificate ctx src len fp t =
                 _ => False # t
 
 ||| Validate a TLS server certificate with explicit trust and SAN identity.
+|||
 phase4CertificateChecks : F1 World Bool
 phase4CertificateChecks t =
   let root # t := the (F1 World (CArray World (length rootCertificate) Bits8))
@@ -374,6 +405,7 @@ phase4CertificateChecks t =
    in isTrueResult result # t
 
 ||| Pump a bounded amount of ciphertext without losing partial feeds.
+|||
 pumpTLS : Nat -> TLSConnection from -> TLSConnection to
        -> CArray World 4096 Bits8 -> Elin World [OpenSSLError] ()
 pumpTLS Z _ _ _ = throw UnreportedFailure
@@ -384,10 +416,15 @@ pumpTLS (S k) src dst buf = do
     consumed <- openssl (feedCiphertext dst buf 0 n)
     if consumed == n then pumpTLS k src dst buf else throw UnreportedFailure
 
+||| Recognize a completed TLS handshake.
+|||
 handshakeDone : TLSProgress () -> Bool
 handshakeDone (Complete ()) = True
 handshakeDone _ = False
 
+||| Advance both TLS handshakes and pump ciphertext until completion or fuel
+||| exhaustion.
+|||
 driveTLS : Nat -> Bool -> Bool -> TLSConnection TLSClient
         -> TLSConnection TLSServer -> CArray World 4096 Bits8
         -> Elin World [OpenSSLError] ()
@@ -402,15 +439,20 @@ driveTLS (S k) cd sd c s buf = do
   pumpTLS 100 s c buf
   driveTLS k fromClient fromServer c s buf
 
+||| Check whether a completed TLS operation returned the expected byte count.
+|||
 completedCount : Bits64 -> TLSProgress Bits64 -> Bool
 completedCount n (Complete m) = n == m
 completedCount _ _ = False
 
+||| Recognize an authenticated peer shutdown.
+|||
 peerClosed : TLSProgress a -> Bool
 peerClosed PeerClosed = True
 peerClosed _ = False
 
 ||| Test client/server TLS over the public memory transport API.
+|||
 phase5TLSChecks : IO Bool
 phase5TLSChecks = do
   root <- runIO (the (F1 World (CArray World (length tlsRootCertificate) Bits8))
@@ -473,6 +515,8 @@ phase5TLSChecks = do
           Right True => True
           _ => False)
 
+||| Run the Idris2 OpenSSL smoke tests and report any failed checks.
+|||
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))

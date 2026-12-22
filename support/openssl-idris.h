@@ -1,8 +1,8 @@
 #ifndef OPENSSL_IDRIS_H
 #define OPENSSL_IDRIS_H
 #include <stdint.h>
-/* Status: zero succeeds; 1 is invalid input; 2 is an unreported failure;
- * 3 indicates incomplete secure heap protection; other failures encode
+/* Status: zero succeeds. 1 is invalid input. 2 is an unreported failure.
+ * 3 indicates incomplete secure heap protection. Other failures encode
  * the OpenSSL error code plus 3. */
 uint64_t idris_openssl_init(void);
 uint32_t idris_openssl_abi(void);

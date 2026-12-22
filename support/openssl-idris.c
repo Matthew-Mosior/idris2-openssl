@@ -24,7 +24,7 @@
 #endif
 
 /* Capture before returning across the FFI boundary. The first error is
- * retained; the rest of the operation's thread-local queue is drained. */
+ * retained. The rest of the operation's thread-local queue is drained. */
 static uint64_t failure(void) {
     unsigned long code = ERR_get_error();
     ERR_clear_error();
@@ -564,7 +564,7 @@ done:
 }
 
 /* KDF output is committed only after successful derivation. The caller
- * supplies resource limits; Argon2 uses one execution thread. */
+ * supplies resource limits. Argon2 uses one execution thread. */
 void *idris_openssl_kdf(void *ctx, int kind, const char *digest,
                         const void *key, uint64_t keylen, const void *salt,
                         uint64_t saltlen, const void *info, uint64_t infolen,
@@ -638,8 +638,8 @@ void *idris_openssl_kdf(void *ctx, int kind, const char *digest,
     return res;
 }
 
-/* EVP_PKEY resources. Public handles contain only public material;
- * the owning context must outlive every handle. */
+/* EVP_PKEY resources. Public handles contain only public material.
+ * The owning context must outlive every handle. */
 typedef struct {
     OSSL_LIB_CTX *ctx;
     EVP_PKEY *key;

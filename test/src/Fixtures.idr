@@ -4,6 +4,8 @@ module Fixtures
 -- Valid 2020-2120. No private key material is included.
 %default total
 
+||| DER-encoded root certificate for offline X.509 verification tests.
+|||
 export
 rootCertificate : List Bits8
 rootCertificate =
@@ -43,6 +45,8 @@ rootCertificate =
   , 0xf3, 0x5c, 0x09
   ]
 
+||| DER-encoded leaf certificate issued by the X.509 test root.
+|||
 export
 leafCertificate : List Bits8
 leafCertificate =
@@ -88,8 +92,10 @@ leafCertificate =
   ]
 
 -- TLS fixtures: generated exclusively for offline unit tests.
--- The leaf private key is PUBLIC TEST MATERIAL; never use it in deployment.
+-- The leaf private key is PUBLIC TEST MATERIAL. Never use it in deployment.
 
+||| DER-encoded root certificate for offline TLS handshake tests.
+|||
 export
 tlsRootCertificate : List Bits8
 tlsRootCertificate =
@@ -131,6 +137,8 @@ tlsRootCertificate =
   , 0xfe, 0x0a
   ]
 
+||| DER-encoded TLS leaf certificate issued by the TLS test root.
+|||
 export
 tlsLeafCertificate : List Bits8
 tlsLeafCertificate =
@@ -176,6 +184,8 @@ tlsLeafCertificate =
   , 0xf9, 0xe2, 0xe5, 0x0b, 0x0c, 0x5f, 0x1a, 0x08
   ]
 
+||| DER-encoded private key for the TLS leaf fixture. Public test material only.
+|||
 export
 tlsTestPrivateKey : List Bits8
 tlsTestPrivateKey =

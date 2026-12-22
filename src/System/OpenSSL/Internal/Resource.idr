@@ -9,11 +9,13 @@ import System.OpenSSL.Prim
 
 ||| Internal, sequentially managed native resource. All aliases share
 ||| the same liveness reference. Do not use concurrently.
+|||
 export
 data Resource : Type -> Type where
   MkResource : Ref s (Maybe AnyPtr) -> Resource s
 
 ||| Decode an allocation result and release its temporary native wrapper.
+|||
 export
 acquire : PrimIO AnyPtr -> F1 World (Either OpenSSLError AnyPtr)
 acquire alloc t =
@@ -28,6 +30,7 @@ acquire alloc t =
 
 ||| Borrow a live pointer for an internal operation. Never return or
 ||| retain the pointer outside the operation.
+|||
 export
 withLive : Resource World
         -> (AnyPtr -> F1 World (Either OpenSSLError a))
@@ -38,6 +41,9 @@ withLive (MkResource r) f t =
         Nothing => Left ResourceClosed # t
         Just p => f p t
 
+||| Combine the operation and cleanup results, preserving both errors when
+||| present.
+|||
 combine : Either OpenSSLError a -> Either OpenSSLError ()
        -> Either OpenSSLError a
 combine v (Right ()) = v
@@ -45,6 +51,7 @@ combine (Right _) (Left e) = Left e
 combine (Left e) (Left c) = Left (CleanupFailure e c)
 
 ||| Allocate a managed resource. Only a matching scope may release it.
+|||
 export
 acquireResource : PrimIO AnyPtr -> F1 World (Either OpenSSLError (Resource World))
 acquireResource alloc t =
@@ -55,7 +62,8 @@ acquireResource alloc t =
                     in Right (MkResource r) # t
 
 ||| Invalidate all aliases before releasing the native allocation.
-||| Sequential only; repeated release is a no-op.
+||| Sequential only. Repeated release is a no-op.
+|||
 export
 releaseResource : Resource World
                -> (AnyPtr -> F1 World (Either OpenSSLError ()))
@@ -69,6 +77,7 @@ releaseResource (MkResource r) release t =
 
 ||| Acquire, use, invalidate, and release a resource on normal returns,
 ||| including typed failures. Not an asynchronous exception bracket.
+|||
 export
 withResource : PrimIO AnyPtr
             -> (AnyPtr -> F1 World (Either OpenSSLError ()))

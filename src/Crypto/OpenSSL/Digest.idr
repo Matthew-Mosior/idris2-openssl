@@ -12,6 +12,7 @@ import System.OpenSSL.Prim
 %default total
 
 ||| Fixed-output digests and SHAKE with a caller-selected output length.
+|||
 public export
 data DigestAlgorithm : Nat -> Type where
   SHA224 : DigestAlgorithm 28
@@ -27,6 +28,8 @@ data DigestAlgorithm : Nat -> Type where
   SHAKE128 : (n : Nat) -> DigestAlgorithm n
   SHAKE256 : (n : Nat) -> DigestAlgorithm n
 
+||| Return the OpenSSL name of the selected digest algorithm.
+|||
 export
 digestName : DigestAlgorithm n -> String
 digestName SHA224 = "SHA224"
@@ -42,14 +45,19 @@ digestName SHA3_512 = "SHA3-512"
 digestName (SHAKE128 _) = "SHAKE128"
 digestName (SHAKE256 _) = "SHAKE256"
 
+||| A managed digest context indexed by its output length.
+|||
 export
 data DigestContext : Nat -> Type where
   MkDigest : Resource World -> DigestContext n
 
+||| Release the native digest context and its fetched algorithm.
+|||
 release : AnyPtr -> F1 World (Either OpenSSLError ())
 release p t = let () # t := ffi (prim__digestFree p) t in Right () # t
 
 ||| Scope a digest context inside its owning library context.
+|||
 export
 withDigest : {n : Nat} -> LibraryContext World -> DigestAlgorithm n
           -> (DigestContext n -> F1 World (Either OpenSSLError a))
@@ -61,6 +69,7 @@ withDigest ctx alg use t =
       (\r => use (MkDigest r))) t
 
 ||| Feed another chunk. A finalized or failed context cannot be reused.
+|||
 export
 updateDigest : {m : Nat} -> DigestContext n -> PrimCArray World b m Bits8
             -> F1 World (Either OpenSSLError ())
@@ -70,6 +79,7 @@ updateDigest (MkDigest r) input t =
     (prim__digestUpdate p (unsafeUnwrap input) (cast m))) t
 
 ||| Finalize once. The output size is indexed by the selected algorithm.
+|||
 export
 finalDigest : {n : Nat} -> DigestContext n -> PrimCArray World b n Bits8
            -> F1 World (Either OpenSSLError ())
@@ -77,6 +87,7 @@ finalDigest (MkDigest r) out = withLive r $ \p =>
   statusResult (prim__digestFinal p (unsafeUnwrap out) (cast n))
 
 ||| One-shot digest, implemented through the incremental API.
+|||
 export
 digest : {m, n : Nat} -> LibraryContext World -> DigestAlgorithm n
       -> PrimCArray World b m Bits8 -> PrimCArray World c n Bits8
@@ -88,6 +99,7 @@ digest ctx alg input out = withDigest ctx alg $ \d, t =>
         Right () => finalDigest d out t
 
 ||| Feed a managed secret without copying it to caller-owned memory.
+|||
 export
 updateDigestSecret : {m : Nat} -> DigestContext n -> SecretBuffer m
                   -> F1 World (Either OpenSSLError ())
@@ -96,6 +108,7 @@ updateDigestSecret (MkDigest r) input = withLive r $ \p =>
     statusResult (prim__digestUpdate p q (cast m))
 
 ||| Finalize into managed storage when the digest itself is sensitive.
+|||
 export
 finalDigestSecret : {n : Nat} -> DigestContext n -> SecretBuffer n
                  -> F1 World (Either OpenSSLError ())

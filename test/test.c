@@ -454,7 +454,7 @@ static void add_ext(X509 *x, X509 *issuer, int nid, const char *val) {
 }
 
 /* Test-only certificate issuance. Production verification consumes
- * externally issued certificates; it does not implement a CA. */
+ * externally issued certificates. It does not implement a CA. */
 static X509 *make_cert(OSSL_LIB_CTX *ctx, EVP_PKEY *key, X509 *issuer,
                        EVP_PKEY *issuerkey, long serial, int ca,
                        int expired, int san) {
@@ -658,7 +658,7 @@ static void *import_test_key(OSSL_LIB_CTX *ctx, EVP_PKEY *key) {
 static void tls_test_payload(void *client, void *server) {
     unsigned char msg[16384], out[16384], tiny[3] = {0xa5,0xa5,0xa5};
     memset(msg, 0x42, sizeof msg);
-    /* WANT_READ must not change destination; capacity is fixed on retry. */
+    /* WANT_READ must not change destination. Capacity is fixed on retry. */
     assert(pkey_number(idris_openssl_tls_read(server, tiny, sizeof tiny))
            == T_WANT_READ);
     assert(tiny[0] == 0xa5 && tiny[1] == 0xa5 && tiny[2] == 0xa5);

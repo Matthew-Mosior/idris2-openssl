@@ -13,6 +13,7 @@ import Crypto.OpenSSL.Secret
 
 ||| AEAD algorithms with type-indexed key lengths. All use a 12-byte
 ||| nonce and a 16-byte authentication tag.
+|||
 public export
 data AEAD : Nat -> Type where
   AES128GCM : AEAD 16
@@ -20,6 +21,8 @@ data AEAD : Nat -> Type where
   AES256GCM : AEAD 32
   ChaCha20Poly1305 : AEAD 32
 
+||| Return the OpenSSL cipher name for the selected AEAD algorithm.
+|||
 cipherName : AEAD k -> String
 cipherName AES128GCM = "AES-128-GCM"
 cipherName AES192GCM = "AES-192-GCM"
@@ -28,6 +31,7 @@ cipherName ChaCha20Poly1305 = "CHACHA20-POLY1305"
 
 ||| Encrypt with a unique nonce for each key. Input and output are
 ||| caller-owned and must not overlap the nonce, AAD or tag buffers.
+|||
 export
 encryptAEAD : {k, a, n : Nat} -> LibraryContext World -> AEAD k
            -> SecretBuffer k -> CArray World 12 Bits8
@@ -44,6 +48,7 @@ encryptAEAD ctx alg key nonce aad plain cipher tag t =
 
 ||| Authenticate before writing plaintext. On failure the destination
 ||| is unchanged. Never use it as a successful result after Left.
+|||
 export
 decryptAEAD : {k, a, n : Nat} -> LibraryContext World -> AEAD k
            -> SecretBuffer k -> CArray World 12 Bits8

@@ -7,18 +7,32 @@ import System.FFI
 %default total
 
 ||| Snapshot of an OpenSSL error queue entry. errorData may contain
-||| application-specific or sensitive text; it is not printed by default.
+||| application-specific or sensitive text. It is not printed by default.
+|||
 public export
 record NativeErrorFrame where
   constructor MkNativeErrorFrame
+  ||| The captured OpenSSL error code.
+  |||
   errorCode : Bits64
+  ||| The native source file associated with the error.
+  |||
   sourceFile : String
+  ||| The native source line associated with the error.
+  |||
   sourceLine : Int
+  ||| The native function associated with the error.
+  |||
   sourceFunction : String
+  ||| Additional error data, which may contain sensitive text.
+  |||
   errorData : String
+  ||| The native flags associated with the error data.
+  |||
   errorFlags : Int
 
 ||| Failure reported by the native shim.
+|||
 public export
 data OpenSSLError
   = InvalidArgument
@@ -30,6 +44,8 @@ data OpenSSLError
   | ResourceClosed
   | CleanupFailure OpenSSLError OpenSSLError
 
+||| Render an error without displaying potentially sensitive native error data.
+|||
 export
 Show OpenSSLError where
   show InvalidArgument = "Invalid argument"
@@ -45,6 +61,7 @@ Show OpenSSLError where
   show (NativeError c) = "OpenSSL error " ++ show c
 
 ||| Decodes a status returned by the C shim.
+|||
 export
 fromStatus : Bits64 -> Either OpenSSLError ()
 fromStatus 0 = Right ()
@@ -54,6 +71,7 @@ fromStatus 3 = Left SecureHeapProtectionUnavailable
 fromStatus c = Left (NativeError (c - 3))
 
 ||| Resolves the captured reason code without reading the error queue.
+|||
 export
 describe : OpenSSLError -> IO String
 describe (NativeError c) = primIO (prim__errorName c)
@@ -66,7 +84,9 @@ describe (CleanupFailure e c) = do
   pure (a ++ "; cleanup: " ++ b)
 describe e = pure (show e)
 
--- Structural recursion over the native entry count.
+||| Read the captured native error frames by structural recursion over their
+||| count.
+|||
 readFrames : Nat -> Bits64 -> AnyPtr -> F1 World (List NativeErrorFrame)
 readFrames Z _ _ t = [] # t
 readFrames (S k) i p t =
@@ -81,6 +101,7 @@ readFrames (S k) i p t =
 
 ||| Read a captured status without consulting the native thread's queue.
 ||| The caller still owns the result wrapper.
+|||
 export
 resultStatus : AnyPtr -> F1 World (Either OpenSSLError ())
 resultStatus p t =
@@ -97,6 +118,7 @@ resultStatus p t =
         v => v # t
 
 ||| Consume a result wrapper that does not contain an owned resource.
+|||
 export
 statusResult : PrimIO AnyPtr -> F1 World (Either OpenSSLError ())
 statusResult act t =
@@ -106,6 +128,7 @@ statusResult act t =
    in rc # t
 
 ||| Consume a result with a scalar value and a captured native status.
+|||
 export
 numberResult : PrimIO AnyPtr -> F1 World (Either OpenSSLError Bits64)
 numberResult act t =
