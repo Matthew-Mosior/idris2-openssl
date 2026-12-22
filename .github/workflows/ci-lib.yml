@@ -35,4 +35,4 @@ jobs:
       - name: Build lib
         run: pack --no-prompt install openssl
       - name: Run test
-        run: pack test openssl
+        run: pack --no-prompt test openssl
