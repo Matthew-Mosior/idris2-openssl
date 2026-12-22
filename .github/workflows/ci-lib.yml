@@ -23,13 +23,13 @@ jobs:
       PACK_DIR: /root/.pack
     strategy:
       fail-fast: false
-    container: ghcr.io/stefan-hoeck/idris2-pack:latest
+    container: ghcr.io/idris-community/idris2-pack:latest
     steps:
       - name: Install dependencies
         run: |
           apt-get update
           apt-get install --yes pkg-config
-          apt-get install --yes openssl
+          apt-get install --yes libssl-dev
       - name: Checkout
         uses: actions/checkout@v2
       - name: Build lib
