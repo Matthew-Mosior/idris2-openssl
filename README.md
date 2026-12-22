@@ -62,6 +62,11 @@ Chez executable application directory.
 - Scoped X.509 certificates, trust stores and untrusted chains.
 - Strict certificate path, TLS purpose and DNS/IP identity validation.
 - Certificate metadata, public key extraction and SHA-256 fingerprints.
+- Scoped TLS client and server contexts and connections with TLS 1.3
+  and explicit TLS 1.2 compatibility.
+- Mandatory client-side peer verification, optional mutual TLS and ALPN.
+- Bounded, transport-independent TLS handshakes, encrypted data transfer
+  and authenticated connection shutdown.
 
 ## Architecture
 
@@ -76,6 +81,10 @@ flowchart TD
     B --> F
     A --> M[Digest / MAC / Cipher / KDF / PKey]
     A --> N[Encoding / X509]
+    A --> T[TLS]
+    T --> N
+    T --> F
+    T --> D
     N --> F
     N --> D
     M --> F
@@ -115,6 +124,8 @@ The shim is responsible for:
   RSA-OAEP encryption, key agreement and encapsulation.
 - Single-object PEM/DER parsing, PKCS#8 encoding and key validation.
 - X.509 parsing, trust store and chain management, path and name checks.
+- TLS context configuration, bounded BIO transport, handshake, record
+  I/O, retry-safe plaintext staging and shutdown.
 - Transfer of native allocation results across the FFI boundary.
 
 ```mermaid
@@ -161,7 +172,7 @@ within the originating native call, avoiding dependencies on thread
 affinity between separate FFI calls when retrieving error codes.
 
 The shim does not implement cryptographic algorithms, resource-liveness
-tracking or high-level protocol state machines. OpenSSL provides the
+tracking or application protocol state machines. OpenSSL provides the
 cryptographic implementations, while Idris2 provides typed abstractions,
 linear state-token sequencing and scoped resource management.
 
@@ -266,6 +277,13 @@ handles are rejected by the safe API.
 | | `loadTrustFile`, `withCertificateChain`, `addIntermediate` |
 | | `ValidationPurpose`, `ValidationResult`, `verifyCertificate` |
 | | `verificationReason` |
+| `System.OpenSSL.TLS` | `TLSConfig`, `TLSContext`, `TLSConnection` |
+| | `withTLSContext`, `setTLSTrust`, `setTLSIdentity`, `setTLSALPN` |
+| | `withClientConnection`, `withServerConnection`, `PeerIdentity` |
+| | `handshakeTLS`, `readTLS`, `writeTLS`, `resumeTLSWrite` |
+| | `TLSProgress`, `tlsFeedCapacity`, `tlsInputEOF`, `shutdownTLS` |
+| | `feedCiphertext`, `drainCiphertext`, `tlsInfo` |
+| | `tlsPeerCertificate`, `tlsVerifyCode` |
 | `System.OpenSSL.Scope` | `openssl`, `withContextE`, `withProviderE` |
 | | `withSecretE` |
 | | `withDigestE`, `withMACE` |
@@ -273,6 +291,7 @@ handles are rejected by the safe API.
 | | `withPublicKeyEncodedE`, `withPrivateKeyEncodedE` |
 | | `withEncryptedPrivateKeyE`, `withCertificateE` |
 | | `withTrustStoreE`, `withCertificateChainE` |
+| | `withTLSContextE`, `withClientConnectionE`, `withServerConnectionE` |
 | `System.OpenSSL.Prim` | Raw, unsafe C FFI |
 
 ### Random byte generation
@@ -487,7 +506,7 @@ failures. Diagnostic text is not included in default error rendering:
 indiscriminately. Once copied into Idris2 strings it cannot be reliably
 scrubbed. The C snapshot is released after extraction.
 
-The native shim ABI is now 6. Legacy raw scalar-returning entry points
+The native shim ABI is now 7. Legacy raw scalar-returning entry points
 still report only the first error code, high-level operations use the
 new result-returning variants.
 
@@ -830,7 +849,8 @@ populated. Paths and trust anchors must come from trusted configuration.
 collection, limited to 64 entries. `addIntermediate` never grants trust.
 The store and chain retain their own references to added certificates,
 the original certificate handles may close before validation. All
-objects must belong to the same library context.
+objects must belong to the same library context. Attaching a store to a
+TLS context freezes it: subsequent additions and file loads are rejected.
 
 ```mermaid
 flowchart TD
@@ -898,6 +918,129 @@ certificate transparency, network I/O or TLS handshakes.
 All new scopes inherit the existing sequential resource rules. The
 corresponding Elin scopes release resources on typed failures. Private
 key encoding and X.509 operations are synchronous.
+
+### TLS transport
+
+`System.OpenSSL.TLS` exposes scoped, role-indexed wrappers around
+`SSL_CTX` and `SSL`. The transport uses bounded memory BIO pairs instead
+of owning sockets. The same API can be driven over a blocking socket,
+an event loop, or an in-memory connection.
+
+```idris
+data TLSRole = TLSClient | TLSServer
+data TLSVersionPolicy = TLS13Only | TLS12And13 | TLS12Only
+data ClientAuth = NoClientAuth | RequireClientAuth
+
+data TLSConfig : TLSRole -> Type where
+  ClientTLS : TLSVersionPolicy -> TLSConfig TLSClient
+  ServerTLS : TLSVersionPolicy -> ClientAuth -> TLSConfig TLSServer
+```
+
+#### Configuration and authentication
+
+- Prefer `TLS13Only` for new deployments. TLS 1.2 is opt-in and uses
+  ECDHE with AEAD cipher suites.
+- Clients require a trust store and a reference identity
+  (`PeerDNS` or `PeerIP`). DNS names also configure SNI, IP addresses
+  do not. Use trusted ASCII DNS A-labels or canonical IP addresses.
+- Servers require a certificate, matching private key and intermediate
+  chain. `RequireClientAuth` also requires a trust store and verifies
+  client certificates. Application authorization remains separate.
+- Trust stores, certificates, keys and chains must originate from the
+  same library context. OpenSSL retains its own references to the
+  configured identity and trust material.
+- TLS context configuration is frozen on the first connection. Attached
+  trust stores are permanently frozen, even after their TLS scope ends.
+  Configure the identity once, discard a context if a native configuration
+  operation partially fails.
+- Optional ALPN uses a vector of nonempty length-prefixed protocol IDs
+  (for example, bytes `[2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49]`
+  represent h2 and http/1.1). The server prefers its own list order.
+  If ALPN is configured, a negotiated protocol is required.
+
+The verification policy uses strict X.509 validation, security level 2,
+a maximum chain depth of eight, SAN-only DNS matching and no partial
+wildcards. TLS compression, renegotiation, session resumption and early
+data are disabled. No application plaintext is accepted before handshake
+completion.
+
+#### Driving the transport
+
+```idris
+import System.OpenSSL
+import Crypto.OpenSSL.X509
+import Data.Linear.Ref1
+
+startClient : LibraryContext World -> TrustStore -> String
+           -> (TLSConnection TLSClient ->
+               F1 World (Either OpenSSLError a))
+           -> F1 World (Either OpenSSLError a)
+startClient ctx trust host use = withTLSContext ctx (ClientTLS TLS13Only) $
+  \tls, t =>
+    let rc # t := setTLSTrust tls trust t
+     in case rc of
+          Left e => Left e # t
+          Right () => withClientConnection tls (PeerDNS host) use t
+```
+
+The callback drives the handshake and all subsequent transport I/O.
+
+```mermaid
+flowchart LR
+    A[Application] -->|writeTLS| B[SSL]
+    B -->|readTLS| A
+    B --> C[Bounded BIO pair]
+    C --> B
+    C -->|drainCiphertext| D[Caller transport]
+    D -->|feedCiphertext| C
+    D <--> E[Peer]
+```
+
+Call `handshakeTLS` until it returns `Complete ()`, pumping ciphertext
+between calls. The same pattern applies to record I/O and shutdown.
+
+| Result | Meaning |
+| --- | --- |
+| `Complete a` | Operation completed, use the returned value. |
+| `WantRead` | Supply ciphertext and retry the pending operation. |
+| `WantWrite` | Drain ciphertext and retry the pending operation. |
+| `PeerClosed` | A peer close_notify was authenticated. |
+| `CloseSent` | The local close_notify was sent, finish shutdown. |
+| `Left e` | Operation failed, discard the connection on fatal errors. |
+
+Always drain pending ciphertext after each TLS operation, including
+handshake completion and shutdown. Preserve unsent transport bytes.
+`tlsFeedCapacity` reports available space, `feedCiphertext` returns the
+number of bytes consumed, and its offset allows feeding an unconsumed
+suffix. A zero count is not EOF. Signal actual transport EOF with
+`tlsInputEOF` only after all buffered incoming ciphertext has been fed.
+Unexpected EOF without close_notify is an error, not clean shutdown.
+
+Plaintext is transferred in nonempty chunks of at most 16 KiB.
+`writeTLS` stages its input in cleared native memory, so a WANT result
+must be retried using `resumeTLSWrite`, with no new input. `readTLS`
+requires a scrubbable `CArrayS` destination and returns the occupied
+prefix length. On WANT, retry with the same capacity, the destination
+is unchanged on WANT or error. Only one TLS operation may be pending
+per connection a pending read cannot be interleaved with a write.
+This is not yet a full-duplex asynchronous scheduling abstraction.
+
+Use `tlsInfo` for the negotiated version, cipher suite and ALPN protocol,
+and `tlsPeerCertificate` to export the established peer's leaf certificate
+in DER or PEM. `tlsVerifyCode` is diagnostic: zero alone does not establish
+that a handshake or authentication succeeded.
+
+Drive `shutdownTLS` to completion and deliver the remaining
+ciphertext before closing the transport. Leaving a resource scope
+frees the connection but does not perform a network shutdown. The
+corresponding Elin scopes provide cleanup on typed failures.
+
+The caller owns the transport, its timeouts and scheduling. TLS does
+not yet provide socket, HTTP client/server, system keychain or async
+runtime adapters. Revocation checking, certificate transparency and
+AIA fetching are not implemented. Native staging memory is scrubbed,
+but is not allocated in the OpenSSL secure heap, OpenSSL's internal
+buffers and other application copies are outside the scrubbing guarantee.
 
 ### Limitations
 

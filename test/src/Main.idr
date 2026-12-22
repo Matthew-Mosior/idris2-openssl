@@ -373,10 +373,110 @@ phase4CertificateChecks t =
       () # t := free1 fp t
    in isTrueResult result # t
 
+||| Pump a bounded amount of ciphertext without losing partial feeds.
+pumpTLS : Nat -> TLSConnection from -> TLSConnection to
+       -> CArray World 4096 Bits8 -> Elin World [OpenSSLError] ()
+pumpTLS Z _ _ _ = throw UnreportedFailure
+pumpTLS (S k) src dst buf = do
+  cap <- openssl (tlsFeedCapacity dst)
+  n <- openssl (drainCiphertext src buf (min cap 4096))
+  if n == 0 then pure () else do
+    consumed <- openssl (feedCiphertext dst buf 0 n)
+    if consumed == n then pumpTLS k src dst buf else throw UnreportedFailure
+
+handshakeDone : TLSProgress () -> Bool
+handshakeDone (Complete ()) = True
+handshakeDone _ = False
+
+driveTLS : Nat -> Bool -> Bool -> TLSConnection TLSClient
+        -> TLSConnection TLSServer -> CArray World 4096 Bits8
+        -> Elin World [OpenSSLError] ()
+driveTLS Z _ _ _ _ _ = throw UnreportedFailure
+driveTLS (S k) True True _ _ _ = pure ()
+driveTLS (S k) cd sd c s buf = do
+  fromClient <- if cd then pure True else
+    map handshakeDone (openssl (handshakeTLS c))
+  pumpTLS 100 c s buf
+  fromServer <- if sd then pure True else
+    map handshakeDone (openssl (handshakeTLS s))
+  pumpTLS 100 s c buf
+  driveTLS k fromClient fromServer c s buf
+
+completedCount : Bits64 -> TLSProgress Bits64 -> Bool
+completedCount n (Complete m) = n == m
+completedCount _ _ = False
+
+peerClosed : TLSProgress a -> Bool
+peerClosed PeerClosed = True
+peerClosed _ = False
+
+||| Test client/server TLS over the public memory transport API.
+phase5TLSChecks : IO Bool
+phase5TLSChecks = do
+  root <- runIO (the (F1 World (CArray World (length tlsRootCertificate) Bits8))
+                    (calloc1 Bits8 (length tlsRootCertificate)))
+  leaf <- runIO (the (F1 World (CArray World (length tlsLeafCertificate) Bits8))
+                    (calloc1 Bits8 (length tlsLeafCertificate)))
+  key <- runIO (the (F1 World (CArrayS World (length tlsTestPrivateKey) Bits8))
+                   (calloc1 Bits8 (length tlsTestPrivateKey)))
+  buf <- runIO (the (F1 World (CArray World 4096 Bits8)) (calloc1 Bits8 4096))
+  msg <- runIO (the (F1 World (CArrayS World 17 Bits8)) (calloc1 Bits8 17))
+  out <- runIO (the (F1 World (CArrayS World 19 Bits8)) (calloc1 Bits8 19))
+  runIO (writeList tlsRootCertificate root)
+  runIO (writeList tlsLeafCertificate leaf)
+  runIO (writeList tlsTestPrivateKey key)
+  runIO (Data.C.Array.set msg FZ 42)
+  result <- runElinIO $ withContextE $ \lib =>
+    withTLSContextE lib (ClientTLS TLS13Only) $ \client =>
+      withTLSContextE lib (ServerTLS TLS13Only NoClientAuth) $ \server => do
+        withTrustStoreE lib ExplicitTrust $ \trust => do
+          withCertificateE lib DER root (cast (length tlsRootCertificate)) $
+            \ca => openssl (addTrustedCertificate trust ca)
+          openssl (setTLSTrust client trust)
+        withCertificateChainE lib $ \chain =>
+          withCertificateE lib DER leaf (cast (length tlsLeafCertificate)) $
+            \cert => withSecretE (length tlsTestPrivateKey) ClearedMemory $
+              \secret => do
+                openssl (copySecret key secret)
+                withPrivateKeyEncodedE lib Ed25519 DER secret
+                  (cast (length tlsTestPrivateKey)) $ \pk =>
+                    openssl (setTLSIdentity server cert pk chain)
+        -- Trust, certificate, key and chain scopes have now closed.
+        exchanged <- withClientConnectionE client (PeerDNS "tls.example.test") $ \c =>
+          withServerConnectionE server $ \s => do
+            driveTLS 100 False False c s buf
+            wrote <- openssl (writeTLS c msg 17)
+            pumpTLS 100 c s buf
+            got <- openssl (readTLS s out 19)
+            byte <- lift1 (Data.C.Array.get out FZ)
+            _ <- openssl (shutdownTLS c)
+            pumpTLS 100 c s buf
+            closed <- openssl (readTLS s out 19)
+            serverClosed <- openssl (shutdownTLS s)
+            pumpTLS 100 s c buf
+            clientClosed <- openssl (shutdownTLS c)
+            pure (completedCount 17 wrote && completedCount 17 got &&
+                  byte == 42 && peerClosed closed &&
+                  handshakeDone serverClosed && handshakeDone clientClosed)
+        escaped <- withClientConnectionE client (PeerDNS "tls.example.test") pure
+        closed <- lift1 (handshakeTLS escaped)
+        pure (exchanged && case closed of
+                             Left ResourceClosed => True
+                             _ => False)
+  runIO (free1 root)
+  runIO (free1 leaf)
+  runIO (frees1 key)
+  runIO (free1 buf)
+  runIO (frees1 msg)
+  runIO (frees1 out)
+  pure (case result of
+          Right True => True
+          _ => False)
+
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))
-  check "ABI version" (!(abiVersion) == 6)
+  check "ABI version" (!(abiVersion) == 7)
   putStrLn !(version)
   check "default provider" (isSuccess !(probeProvider "default"))
   check "invalid provider" (not (isSuccess !(probeProvider "")))
@@ -471,4 +571,5 @@ main = do
       check "Elin failure invalidated key" closed
   check "PKCS8 clear and encrypted round trip" !(runIO phase4EncodingChecks)
   check "X509 explicit trust and identity" !(runIO phase4CertificateChecks)
+  check "TLS verified handshake, transport and shutdown" !(phase5TLSChecks)
   putStrLn "OpenSSL Idris2 smoke tests passed"

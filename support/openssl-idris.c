@@ -37,7 +37,7 @@ uint64_t idris_openssl_init(void) {
     ERR_clear_error();
     return 0;
 }
-uint32_t idris_openssl_abi(void) { return 6; }
+uint32_t idris_openssl_abi(void) { return 7; }
 const char *idris_openssl_version(void) {
     return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -1315,7 +1315,7 @@ done:
 
 /* Certificates and independent reference-counted trust/chain containers. */
 typedef struct { OSSL_LIB_CTX *ctx; X509 *cert; } cert_handle;
-typedef struct { OSSL_LIB_CTX *ctx; X509_STORE *store; } trust_handle;
+typedef struct { OSSL_LIB_CTX *ctx; X509_STORE *store; int frozen; } trust_handle;
 typedef struct { OSSL_LIB_CTX *ctx; STACK_OF(X509) *certs; } chain_handle;
 
 void *idris_openssl_cert_import(void *ctx, int format,
@@ -1474,7 +1474,7 @@ void *idris_openssl_trust_add(void *p, void *cert) {
     if (!r) return NULL;
     trust_handle *h = p;
     cert_handle *c = cert;
-    if (!h || !c || h->ctx != c->ctx) r->status = 1;
+    if (!h || !c || h->ctx != c->ctx || h->frozen) r->status = 1;
     else if (X509_STORE_add_cert(h->store, c->cert) != 1) capture(r);
     ERR_clear_error();
     return r;
@@ -1606,9 +1606,504 @@ void *idris_openssl_trust_file(void *p, const char *file) {
     allocation_result *r = new_result();
     if (!r) return NULL;
     trust_handle *h = p;
-    if (!h || !file || !*file) r->status = 1;
+    if (!h || !file || !*file || h->frozen) r->status = 1;
     else if (X509_STORE_load_file_ex(h->store, file, h->ctx, NULL) != 1)
         capture(r);
     ERR_clear_error();
     return r;
+}
+
+/* Phase 5. A TLS connection owns one bounded BIO pair. The caller drives
+ * ciphertext I/O, so this layer neither owns sockets nor blocks in I/O.
+ * Context configuration is frozen once the first connection is made. */
+#define TLS_BIO_CAP 65536
+#define TLS_RECORD_CAP 16384
+#define TLS_ALPN_CAP 4096
+#define TLS_WANT_READ (UINT64_MAX)
+#define TLS_WANT_WRITE (UINT64_MAX - 1)
+#define TLS_PEER_CLOSED (UINT64_MAX - 2)
+#define TLS_CLOSE_SENT (UINT64_MAX - 3)
+
+typedef struct {
+    OSSL_LIB_CTX *lib;
+    SSL_CTX *ssl;
+    int role;                    /* 0 client, 1 server, 2 mutual TLS server */
+    int frozen, trust_set, identity_set, broken;
+    unsigned char *alpn;
+    unsigned int alpn_len;
+} tls_context;
+
+enum tls_phase { TLS_HANDSHAKE, TLS_OPEN, TLS_CLOSING, TLS_CLOSED, TLS_FAILED };
+enum tls_pending { TLS_IDLE, TLS_READ_PENDING, TLS_WRITE_PENDING };
+
+typedef struct {
+    SSL *ssl;
+    BIO *transport;
+    tls_context *owner;
+    enum tls_phase phase;
+    enum tls_pending pending;
+    int established, input_eof;
+    unsigned char *scratch;
+    size_t requested;
+} tls_connection;
+
+static int tls_alpn_select(SSL *ssl, const unsigned char **out,
+                          unsigned char *outlen, const unsigned char *in,
+                          unsigned int inlen, void *arg) {
+    (void)ssl;
+    tls_context *h = arg;
+    unsigned char *choice = NULL;
+    if (SSL_select_next_proto(&choice, outlen, h->alpn, h->alpn_len,
+                              in, inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = choice;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+static int tls_valid_alpn(const unsigned char *p, uint64_t n) {
+    if (!p || !n || n > TLS_ALPN_CAP) return 0;
+    size_t i = 0;
+    while (i < n) {
+        size_t len = p[i++];
+        if (!len || len > n - i) return 0;
+        i += len;
+    }
+    return i == n;
+}
+
+void *idris_openssl_tls_context_new(void *lib, int role, int versions) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!lib || role < 0 || role > 2 || versions < 0 || versions > 2) {
+        r->status = 1; return r;
+    }
+    tls_context *h = OPENSSL_zalloc(sizeof *h);
+    if (!h) goto fail;
+    h->lib = lib;
+    h->role = role;
+    h->ssl = SSL_CTX_new_ex(lib, NULL, role == 0 ? TLS_client_method()
+                                                 : TLS_server_method());
+    if (!h->ssl ||
+        !SSL_CTX_set_min_proto_version(h->ssl,
+            versions == 0 ? TLS1_3_VERSION : TLS1_2_VERSION) ||
+        !SSL_CTX_set_max_proto_version(h->ssl,
+            versions == 2 ? TLS1_2_VERSION : TLS1_3_VERSION) ||
+        SSL_CTX_set_cipher_list(h->ssl,
+            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+            "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:"
+            "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256") != 1 ||
+        SSL_CTX_set_ciphersuites(h->ssl,
+            "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
+            "TLS_AES_128_GCM_SHA256") != 1 ||
+        SSL_CTX_set_max_early_data(h->ssl, 0) != 1 ||
+        SSL_CTX_set_num_tickets(h->ssl, 0) != 1) goto fail;
+    SSL_CTX_set_options(h->ssl, SSL_OP_NO_COMPRESSION |
+        SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET);
+    SSL_CTX_set_session_cache_mode(h->ssl, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_security_level(h->ssl, 2);
+    SSL_CTX_set_verify_depth(h->ssl, 8);
+    SSL_CTX_set_verify(h->ssl, role == 0 ? SSL_VERIFY_PEER :
+        role == 2 ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT :
+                    SSL_VERIFY_NONE, NULL);
+    X509_VERIFY_PARAM *param = SSL_CTX_get0_param(h->ssl);
+    if (!param || X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_X509_STRICT)
+                  != 1) goto fail;
+    X509_VERIFY_PARAM_set_auth_level(param, 2);
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+        X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    /* Limit memory used by peer certificate messages. */
+    SSL_CTX_set_max_cert_list(h->ssl, 1024 * 1024);
+    r->value = h;
+    ERR_clear_error();
+    return r;
+fail:
+    capture(r);
+    if (h) { SSL_CTX_free(h->ssl); OPENSSL_free(h); }
+    ERR_clear_error();
+    return r;
+}
+
+void idris_openssl_tls_context_free(void *p) {
+    tls_context *h = p;
+    if (h) {
+        SSL_CTX_free(h->ssl);
+        OPENSSL_free(h->alpn);
+        OPENSSL_free(h);
+    }
+}
+
+void *idris_openssl_tls_trust(void *p, void *store) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_context *h = p;
+    trust_handle *s = store;
+    if (!h || !s || h->frozen || h->broken || h->lib != s->ctx || h->role == 1)
+        r->status = 1;
+    else if (SSL_CTX_set1_verify_cert_store(h->ssl, s->store) != 1) {
+        capture(r); h->broken = 1;
+    }
+    else { h->trust_set = 1; s->frozen = 1; }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_identity(void *p, void *cert, void *key, void *chain) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_context *h = p;
+    cert_handle *c = cert;
+    pkey_handle *k = key;
+    chain_handle *ch = chain;
+    if (!h || !c || !k || !ch || h->frozen || h->broken || h->identity_set ||
+        !k->private_key ||
+        h->lib != c->ctx || h->lib != k->ctx || h->lib != ch->ctx)
+        r->status = 1;
+    else if (X509_check_private_key(c->cert, k->key) != 1) capture(r);
+    else if (SSL_CTX_use_cert_and_key(h->ssl, c->cert, k->key,
+                                     ch->certs, 1) != 1) {
+        capture(r); h->broken = 1;
+    }
+    else h->identity_set = 1;
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_alpn(void *p, const void *data, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_context *h = p;
+    if (!h || h->frozen || h->broken || !tls_valid_alpn(data, n)) {
+        r->status = 1; return r;
+    }
+    unsigned char *copy = OPENSSL_memdup(data, (size_t)n);
+    if (!copy) capture(r);
+    else if (h->role == 0 &&
+             SSL_CTX_set_alpn_protos(h->ssl, copy, (unsigned int)n) != 0) {
+        capture(r); h->broken = 1; OPENSSL_free(copy);
+    } else {
+        OPENSSL_free(h->alpn);
+        h->alpn = copy;
+        h->alpn_len = (unsigned int)n;
+        if (h->role != 0) SSL_CTX_set_alpn_select_cb(h->ssl, tls_alpn_select, h);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_connection_new(void *p, int identity_kind,
+                                      const char *identity) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_context *h = p;
+    if (!h || h->broken || !identity ||
+        (h->role == 0 && (!h->trust_set || identity_kind < 1 ||
+          identity_kind > 2 || (identity_kind == 1 && !valid_dns(identity)) ||
+          (identity_kind == 2 && !*identity))) ||
+        (h->role != 0 && (identity_kind || *identity || !h->identity_set)) ||
+        (h->role == 2 && !h->trust_set)) {
+        r->status = 1; return r;
+    }
+    tls_connection *c = OPENSSL_zalloc(sizeof *c);
+    BIO *inside = NULL;
+    if (!c) goto fail;
+    c->owner = h;
+    c->ssl = SSL_new(h->ssl);
+    c->scratch = OPENSSL_malloc(TLS_RECORD_CAP);
+    if (!c->ssl || !c->scratch ||
+        BIO_new_bio_pair(&inside, TLS_BIO_CAP, &c->transport, TLS_BIO_CAP) != 1)
+        goto fail;
+    SSL_set_bio(c->ssl, inside, inside);
+    inside = NULL;
+    if (h->role == 0) {
+        SSL_set_connect_state(c->ssl);
+        if (identity_kind == 1) {
+            if (SSL_set1_host(c->ssl, identity) != 1 ||
+                SSL_set_tlsext_host_name(c->ssl, identity) != 1) goto fail;
+        } else if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl),
+                                                  identity) != 1) {
+            r->status = 1; goto done;
+        }
+    } else SSL_set_accept_state(c->ssl);
+    h->frozen = 1;
+    r->value = c;
+    ERR_clear_error();
+    return r;
+fail:
+    capture(r);
+done:
+    BIO_free(inside);
+    if (c) {
+        SSL_free(c->ssl);
+        BIO_free(c->transport);
+        OPENSSL_clear_free(c->scratch, TLS_RECORD_CAP);
+        OPENSSL_free(c);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void idris_openssl_tls_connection_free(void *p) {
+    tls_connection *c = p;
+    if (c) {
+        SSL_free(c->ssl);
+        BIO_free(c->transport);
+        OPENSSL_clear_free(c->scratch, TLS_RECORD_CAP);
+        OPENSSL_free(c);
+    }
+}
+
+static void tls_clear_pending(tls_connection *c) {
+    OPENSSL_cleanse(c->scratch, TLS_RECORD_CAP);
+    c->pending = TLS_IDLE;
+    c->requested = 0;
+}
+
+/* SSL_get_error must run immediately after the failed SSL call on the
+ * originating native thread, before any other OpenSSL operations. */
+static void tls_progress(allocation_result *r, tls_connection *c, int rc,
+                         int allow_close) {
+    int err = SSL_get_error(c->ssl, rc);
+    if (err == SSL_ERROR_WANT_READ) r->number = TLS_WANT_READ;
+    else if (err == SSL_ERROR_WANT_WRITE) r->number = TLS_WANT_WRITE;
+    else if (err == SSL_ERROR_ZERO_RETURN && allow_close) {
+        c->phase = TLS_CLOSING;
+        tls_clear_pending(c);
+        r->number = TLS_PEER_CLOSED;
+    } else {
+        capture(r);
+        c->phase = TLS_FAILED;
+        tls_clear_pending(c);
+    }
+    ERR_clear_error();
+}
+
+void *idris_openssl_tls_handshake(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->phase != TLS_HANDSHAKE) { r->status = 1; return r; }
+    int rc = SSL_do_handshake(c->ssl);
+    if (rc != 1) tls_progress(r, c, rc, 0);
+    else {
+        const unsigned char *alpn = NULL;
+        unsigned int alpn_len = 0;
+        SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
+        if ((c->owner->role != 1 && (!SSL_get0_peer_certificate(c->ssl) ||
+             SSL_get_verify_result(c->ssl) != X509_V_OK)) ||
+            (c->owner->alpn_len && !alpn_len)) {
+            r->status = 2;
+            c->phase = TLS_FAILED;
+        } else {
+            c->established = 1; /* protocol established under configured policy */
+            c->phase = TLS_OPEN;
+        }
+    }
+    ERR_clear_error();
+    return r;
+}
+
+/* Start a write by making an owned immutable copy. On WANT the caller
+ * resumes without passing any buffer, preventing changed-data retries. */
+static void tls_write_step(allocation_result *r, tls_connection *c) {
+    size_t n = 0;
+    int rc = SSL_write_ex(c->ssl, c->scratch, c->requested, &n);
+    if (rc != 1) tls_progress(r, c, rc, 1);
+    else if (n != c->requested) {
+        capture(r); c->phase = TLS_FAILED; tls_clear_pending(c);
+    } else {
+        r->number = n;
+        tls_clear_pending(c);
+    }
+    ERR_clear_error();
+}
+
+void *idris_openssl_tls_write(void *p, const void *data, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->phase != TLS_OPEN || c->pending != TLS_IDLE ||
+        !data || !n || n > TLS_RECORD_CAP) { r->status = 1; return r; }
+    memcpy(c->scratch, data, (size_t)n);
+    c->requested = (size_t)n;
+    c->pending = TLS_WRITE_PENDING;
+    tls_write_step(r, c);
+    return r;
+}
+
+void *idris_openssl_tls_resume_write(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->phase != TLS_OPEN || c->pending != TLS_WRITE_PENDING) {
+        r->status = 1; return r;
+    }
+    tls_write_step(r, c);
+    return r;
+}
+
+void *idris_openssl_tls_read(void *p, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->phase != TLS_OPEN || c->pending == TLS_WRITE_PENDING ||
+        !out || !cap || cap > TLS_RECORD_CAP ||
+        (c->pending == TLS_READ_PENDING && c->requested != cap)) {
+        r->status = 1; return r;
+    }
+    c->requested = (size_t)cap;
+    c->pending = TLS_READ_PENDING;
+    size_t n = 0;
+    int rc = SSL_read_ex(c->ssl, c->scratch, c->requested, &n);
+    if (rc != 1) tls_progress(r, c, rc, 1);
+    else if (!n || n > cap) {
+        capture(r); c->phase = TLS_FAILED; tls_clear_pending(c);
+    } else {
+        memcpy(out, c->scratch, n);
+        r->number = n;
+        tls_clear_pending(c);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+/* Ciphertext transport: zero means no current space/data, not EOF. */
+void *idris_openssl_tls_feed(void *p, const void *data, uint64_t n) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->input_eof || c->phase == TLS_FAILED ||
+        c->phase == TLS_CLOSED || !buffer_ok(data, n) || n > INT_MAX) {
+        r->status = 1; return r;
+    }
+    if (n) {
+        int rc = BIO_write(c->transport, data, (int)n);
+        if (rc > 0) r->number = (uint64_t)rc;
+        else if (!BIO_should_retry(c->transport)) capture(r);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_drain(void *p, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || !buffer_ok(out, cap) || cap > INT_MAX) {
+        r->status = 1; return r;
+    }
+    if (cap) {
+        int rc = BIO_read(c->transport, out, (int)cap);
+        if (rc > 0) r->number = (uint64_t)rc;
+        else if (!BIO_should_retry(c->transport) && !BIO_eof(c->transport))
+            capture(r);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_feed_capacity(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->phase == TLS_FAILED || c->phase == TLS_CLOSED || c->input_eof)
+        r->status = 1;
+    else r->number = BIO_ctrl_get_write_guarantee(c->transport);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_input_eof(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c) r->status = 1;
+    else if (!c->input_eof) {
+        if (BIO_shutdown_wr(c->transport) != 1) capture(r);
+        else c->input_eof = 1;
+    }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_shutdown(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || (c->phase != TLS_OPEN && c->phase != TLS_CLOSING) ||
+        c->pending != TLS_IDLE) { r->status = 1; return r; }
+    c->phase = TLS_CLOSING;
+    int rc = SSL_shutdown(c->ssl);
+    if (rc == 1) c->phase = TLS_CLOSED;
+    else if (rc == 0) r->number = TLS_CLOSE_SENT;
+    else tls_progress(r, c, rc, 1);
+    ERR_clear_error();
+    return r;
+}
+
+/* Negotiated information is valid only after protocol establishment. */
+void *idris_openssl_tls_info(void *p, int field, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || !c->established || c->phase == TLS_FAILED ||
+        field < 0 || field > 2 || !buffer_ok(out, cap)) {
+        r->status = 1; return r;
+    }
+    const unsigned char *s = NULL;
+    size_t n = 0;
+    if (field == 2) {
+        unsigned int len = 0;
+        SSL_get0_alpn_selected(c->ssl, &s, &len);
+        n = len;
+    } else {
+        s = (const unsigned char *)(field == 0 ? SSL_get_version(c->ssl) :
+                                                SSL_get_cipher_name(c->ssl));
+        if (s) n = strlen((const char *)s);
+    }
+    if (n > cap) r->status = 1;
+    else { if (n) memcpy(out, s, n); r->number = n; }
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_peer_cert(void *p, int format, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || !c->established || c->phase == TLS_FAILED) {
+        r->status = 1; return r;
+    }
+    X509 *cert = SSL_get0_peer_certificate(c->ssl);
+    unsigned char *der = NULL;
+    if (!cert) { r->status = 1; return r; }
+    int n = i2d_X509(cert, &der);
+    if (n <= 0) capture(r);
+    else write_encoded(r, format, "CERTIFICATE", der, (size_t)n, out, cap, 0);
+    OPENSSL_free(der);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_tls_verify_code(void *p) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_connection *c = p;
+    if (!c || c->owner->role == 1 ||
+        (c->phase == TLS_HANDSHAKE && !c->established)) r->status = 1;
+    else r->number = (uint64_t)SSL_get_verify_result(c->ssl);
+    ERR_clear_error();
+    return r;
+}
+
+/* Offset-aware feed: the caller can retry an unconsumed ciphertext suffix
+ * without copying it or changing the underlying array. */
+void *idris_openssl_tls_feed_at(void *p, const void *data, uint64_t cap,
+                               uint64_t offset, uint64_t n) {
+    if (!buffer_ok(data, cap) || offset > cap || n > cap - offset) {
+        allocation_result *r = new_result();
+        if (r) r->status = 1;
+        return r;
+    }
+    return idris_openssl_tls_feed(p, n ? (const unsigned char *)data + offset
+                                       : data, n);
 }

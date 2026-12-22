@@ -9,6 +9,7 @@ import Crypto.OpenSSL.X509
 import Crypto.OpenSSL.Secret
 import Data.C.Array
 import System.OpenSSL.Context
+import System.OpenSSL.TLS
 import System.OpenSSL.Provider
 import System.OpenSSL.Error
 
@@ -137,3 +138,27 @@ withCertificateChainE : LibraryContext World
                      -> Elin World [OpenSSLError] a
 withCertificateChainE ctx use =
   openssl (withCertificateChain ctx (asF1 . use))
+
+||| Scope a TLS context with typed exception handling.
+export
+withTLSContextE : LibraryContext World -> TLSConfig role
+               -> (TLSContext role -> Elin World [OpenSSLError] a)
+               -> Elin World [OpenSSLError] a
+withTLSContextE ctx config use =
+  openssl (withTLSContext ctx config (asF1 . use))
+
+||| Scope a client TLS connection with typed error handling.
+export
+withClientConnectionE : TLSContext TLSClient -> PeerIdentity
+                     -> (TLSConnection TLSClient -> Elin World [OpenSSLError] a)
+                     -> Elin World [OpenSSLError] a
+withClientConnectionE ctx identity use =
+  openssl (withClientConnection ctx identity (asF1 . use))
+
+||| Scope a server TLS connection with typed error handling.
+export
+withServerConnectionE : TLSContext TLSServer
+                     -> (TLSConnection TLSServer -> Elin World [OpenSSLError] a)
+                     -> Elin World [OpenSSLError] a
+withServerConnectionE ctx use =
+  openssl (withServerConnection ctx (asF1 . use))

@@ -376,3 +376,97 @@ prim__verifyReason : Bits32 -> PrimIO String
 export
 %foreign "C:idris_openssl_trust_file, openssl-idris"
 prim__trustFile : AnyPtr -> String -> PrimIO AnyPtr
+
+||| Allocate a TLS context with the given role and version policy.
+export
+%foreign "C:idris_openssl_tls_context_new, openssl-idris"
+prim__tlsContextNew : AnyPtr -> Int -> Int -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_tls_context_free, openssl-idris"
+prim__tlsContextFree : AnyPtr -> PrimIO ()
+
+||| Retain the trust store and freeze its configuration.
+export
+%foreign "C:idris_openssl_tls_trust, openssl-idris"
+prim__tlsTrust : AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Retain the certificate, matching private key and intermediate chain.
+export
+%foreign "C:idris_openssl_tls_identity, openssl-idris"
+prim__tlsIdentity : AnyPtr -> AnyPtr -> AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Configure a length-prefixed vector of ALPN protocol identifiers.
+export
+%foreign "C:idris_openssl_tls_alpn, openssl-idris"
+prim__tlsALPN : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Allocate a TLS connection and its bounded transport BIO pair.
+export
+%foreign "C:idris_openssl_tls_connection_new, openssl-idris"
+prim__tlsConnectionNew : AnyPtr -> Int -> String -> PrimIO AnyPtr
+
+export
+%foreign "C:idris_openssl_tls_connection_free, openssl-idris"
+prim__tlsConnectionFree : AnyPtr -> PrimIO ()
+
+||| Drive a single handshake step.
+export
+%foreign "C:idris_openssl_tls_handshake, openssl-idris"
+prim__tlsHandshake : AnyPtr -> PrimIO AnyPtr
+
+||| Stage and write one plaintext chunk.
+export
+%foreign "C:idris_openssl_tls_write, openssl-idris"
+prim__tlsWrite : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Retry a pending write with the original owned staging buffer.
+export
+%foreign "C:idris_openssl_tls_resume_write, openssl-idris"
+prim__tlsResumeWrite : AnyPtr -> PrimIO AnyPtr
+
+||| Read a plaintext chunk into native staging and copy on success.
+export
+%foreign "C:idris_openssl_tls_read, openssl-idris"
+prim__tlsRead : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Feed an occupied ciphertext slice, returning bytes consumed.
+export
+%foreign "C:idris_openssl_tls_feed_at, openssl-idris"
+prim__tlsFeedAt : AnyPtr -> AnyPtr -> Bits64 -> Bits64 -> Bits64
+               -> PrimIO AnyPtr
+
+||| Drain a ciphertext prefix, returning bytes written.
+export
+%foreign "C:idris_openssl_tls_drain, openssl-idris"
+prim__tlsDrain : AnyPtr -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Current available ciphertext input capacity.
+export
+%foreign "C:idris_openssl_tls_feed_capacity, openssl-idris"
+prim__tlsFeedCapacity : AnyPtr -> PrimIO AnyPtr
+
+||| Mark the underlying transport's read side EOF.
+export
+%foreign "C:idris_openssl_tls_input_eof, openssl-idris"
+prim__tlsInputEOF : AnyPtr -> PrimIO AnyPtr
+
+||| Drive the close_notify exchange.
+export
+%foreign "C:idris_openssl_tls_shutdown, openssl-idris"
+prim__tlsShutdown : AnyPtr -> PrimIO AnyPtr
+
+||| Obtain version, cipher name or negotiated ALPN.
+export
+%foreign "C:idris_openssl_tls_info, openssl-idris"
+prim__tlsInfo : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Export the negotiated peer's leaf certificate.
+export
+%foreign "C:idris_openssl_tls_peer_cert, openssl-idris"
+prim__tlsPeerCert : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Return the native verification result after handshake success/failure.
+export
+%foreign "C:idris_openssl_tls_verify_code, openssl-idris"
+prim__tlsVerifyCode : AnyPtr -> PrimIO AnyPtr

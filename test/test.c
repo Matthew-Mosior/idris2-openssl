@@ -6,6 +6,7 @@
 #include <openssl/crypto.h>
 #include <openssl/x509v3.h>
 #include <openssl/pem.h>
+
 /* Known-answer tests and negative cases for the EVP shim. */
 static void phase2_ok(void *r) {
     assert(r && idris_openssl_result_status(r) == 0);
@@ -592,13 +593,297 @@ static void phase4_tests(void) {
     idris_openssl_context_free(ctx);
 }
 
+/* TLS integration tests: the same bounded BIO transport exposed to Idris. */
+#define T_WANT_READ UINT64_MAX
+#define T_WANT_WRITE (UINT64_MAX - 1)
+#define T_PEER_CLOSED (UINT64_MAX - 2)
+#define T_CLOSE_SENT (UINT64_MAX - 3)
+
+static void tls_pump(void *from, void *to) {
+    unsigned char buf[137];
+    for (;;) {
+        uint64_t cap = pkey_number(idris_openssl_tls_feed_capacity(to));
+        if (!cap) return;
+        if (cap > sizeof buf) cap = sizeof buf;
+        uint64_t n = pkey_number(idris_openssl_tls_drain(from, buf, cap));
+        if (!n) return;
+        assert(pkey_number(idris_openssl_tls_feed_at(to, buf, sizeof buf, 0, n)) == n);
+    }
+}
+
+/* Return 1 on both endpoints' completion, 0 on fatal rejection.
+ * Bound the loop so an accidental transport deadlock fails the test. */
+static int tls_handshake_pair(void *client, void *server) {
+    int cd = 0, sd = 0;
+    for (int i = 0; i < 1000 && (!cd || !sd); ++i) {
+        if (!cd) {
+            void *r = idris_openssl_tls_handshake(client);
+            assert(r);
+            if (idris_openssl_result_status(r)) {
+                idris_openssl_result_free(r); return 0;
+            }
+            uint64_t n = pkey_number(r);
+            assert(n == 0 || n == T_WANT_READ || n == T_WANT_WRITE);
+            cd = n == 0;
+        }
+        tls_pump(client, server);
+        if (!sd) {
+            void *r = idris_openssl_tls_handshake(server);
+            assert(r);
+            if (idris_openssl_result_status(r)) {
+                idris_openssl_result_free(r); return 0;
+            }
+            uint64_t n = pkey_number(r);
+            assert(n == 0 || n == T_WANT_READ || n == T_WANT_WRITE);
+            sd = n == 0;
+        }
+        tls_pump(server, client);
+    }
+    assert(cd && sd);
+    return 1;
+}
+
+static void *import_test_key(OSSL_LIB_CTX *ctx, EVP_PKEY *key) {
+    PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(key);
+    unsigned char *der = NULL;
+    assert(p8);
+    int n = i2d_PKCS8_PRIV_KEY_INFO(p8, &der);
+    assert(n > 0);
+    void *p = phase2_value(idris_openssl_private_import_clear(ctx, 6, 0, der, n));
+    OPENSSL_clear_free(der, n);
+    PKCS8_PRIV_KEY_INFO_free(p8);
+    return p;
+}
+
+static void tls_test_payload(void *client, void *server) {
+    unsigned char msg[16384], out[16384], tiny[3] = {0xa5,0xa5,0xa5};
+    memset(msg, 0x42, sizeof msg);
+    /* WANT_READ must not change destination; capacity is fixed on retry. */
+    assert(pkey_number(idris_openssl_tls_read(server, tiny, sizeof tiny))
+           == T_WANT_READ);
+    assert(tiny[0] == 0xa5 && tiny[1] == 0xa5 && tiny[2] == 0xa5);
+    phase2_fail(idris_openssl_tls_read(server, out, sizeof out));
+    phase2_fail(idris_openssl_tls_write(server, msg, 1));
+    assert(pkey_number(idris_openssl_tls_write(client, msg, sizeof tiny)) == 3);
+    tls_pump(client, server);
+    assert(pkey_number(idris_openssl_tls_read(server, tiny, sizeof tiny)) == 3);
+    assert(!memcmp(tiny, msg, sizeof tiny));
+    /* Fill the bounded BIO until a native write needs to be retried. */
+    unsigned count = 0;
+    uint64_t n = 0;
+    while (count < 20) {
+        n = pkey_number(idris_openssl_tls_write(client, msg, sizeof msg));
+        if (n == T_WANT_WRITE || n == T_WANT_READ) break;
+        assert(n == sizeof msg);
+        ++count;
+    }
+    assert(count > 0 && count < 20);
+    assert(n == T_WANT_WRITE);
+    phase2_fail(idris_openssl_tls_write(client, msg, sizeof msg));
+    phase2_fail(idris_openssl_tls_shutdown(client));
+    /* Change the caller buffer: resume must still transmit original bytes. */
+    memset(msg, 0x99, sizeof msg);
+    unsigned received = 0;
+    int finished = 0;
+    for (int steps = 0; steps < 1000 && received < count + 1; ++steps) {
+        tls_pump(client, server);
+        if (!finished) {
+            n = pkey_number(idris_openssl_tls_resume_write(client));
+            if (n == sizeof msg) finished = 1;
+            else assert(n == T_WANT_WRITE || n == T_WANT_READ);
+        }
+        n = pkey_number(idris_openssl_tls_read(server, out, sizeof out));
+        if (n == T_WANT_READ || n == T_WANT_WRITE) continue;
+        assert(n == sizeof out);
+        for (size_t j = 0; j < n; ++j) assert(out[j] == 0x42);
+        ++received;
+    }
+    assert(finished && received == count + 1);
+    /* Reverse direction application data. */
+    assert(pkey_number(idris_openssl_tls_write(server, "reply", 5)) == 5);
+    tls_pump(server, client);
+    assert(pkey_number(idris_openssl_tls_read(client, out, sizeof out)) == 5);
+    assert(!memcmp(out, "reply", 5));
+    phase2_fail(idris_openssl_tls_feed_at(client, msg, sizeof msg, sizeof msg, 1));
+    OPENSSL_cleanse(out, sizeof out);
+    OPENSSL_cleanse(msg, sizeof msg);
+}
+
+static void tls_test_shutdown(void *client, void *server) {
+    uint64_t n = pkey_number(idris_openssl_tls_shutdown(client));
+    assert(n == T_CLOSE_SENT || n == T_WANT_READ);
+    tls_pump(client, server);
+    unsigned char out[8] = {0xa5};
+    assert(pkey_number(idris_openssl_tls_read(server, out, sizeof out))
+           == T_PEER_CLOSED);
+    assert(out[0] == 0xa5);
+    assert(pkey_number(idris_openssl_tls_shutdown(server)) == 0);
+    tls_pump(server, client);
+    assert(pkey_number(idris_openssl_tls_shutdown(client)) == 0);
+    phase2_fail(idris_openssl_tls_write(client, "x", 1));
+}
+
+static void phase5_tests(void) {
+    OSSL_LIB_CTX *lib = phase2_value(idris_openssl_context_new());
+    EVP_PKEY *rk = EVP_PKEY_Q_keygen(lib, NULL, "ED25519");
+    EVP_PKEY *ik = EVP_PKEY_Q_keygen(lib, NULL, "ED25519");
+    EVP_PKEY *sk = EVP_PKEY_Q_keygen(lib, NULL, "ED25519");
+    EVP_PKEY *ck = EVP_PKEY_Q_keygen(lib, NULL, "ED25519");
+    assert(rk && ik && sk && ck);
+    X509 *root = make_cert(lib, rk, NULL, rk, 1, 1, 0, 0);
+    X509 *inter = make_cert(lib, ik, root, rk, 2, 1, 0, 0);
+    X509 *server_cert = make_cert(lib, sk, inter, ik, 3, 0, 0, 1);
+    X509 *client_cert = make_cert(lib, ck, root, rk, 4, 0, 0, 0);
+    X509_EXTENSION *old = X509_delete_ext(client_cert,
+        X509_get_ext_by_NID(client_cert, NID_ext_key_usage, -1));
+    assert(old);
+    X509_EXTENSION_free(old);
+    add_ext(client_cert, root, NID_ext_key_usage, "clientAuth");
+    assert(X509_sign(client_cert, rk, NULL) > 0);
+    void *ca = import_cert(lib, root), *ic = import_cert(lib, inter);
+    void *sc = import_cert(lib, server_cert), *cc = import_cert(lib, client_cert);
+    void *skey = import_test_key(lib, sk), *ckey = import_test_key(lib, ck);
+    void *trust = phase2_value(idris_openssl_trust_new(lib, 0));
+    void *empty = phase2_value(idris_openssl_trust_new(lib, 0));
+    void *chain = phase2_value(idris_openssl_chain_new(lib));
+    void *emptychain = phase2_value(idris_openssl_chain_new(lib));
+    phase2_ok(idris_openssl_trust_add(trust, ca));
+    phase2_ok(idris_openssl_chain_add(chain, ic));
+    unsigned char protocols[] = {2,'h','2',8,'h','t','t','p','/','1','.','1'};
+    unsigned char other[] = {3,'f','o','o'};
+    unsigned char invalid[] = {0};
+    void *cx = phase2_value(idris_openssl_tls_context_new(lib, 0, 0));
+    void *sx = phase2_value(idris_openssl_tls_context_new(lib, 1, 0));
+    phase2_fail(idris_openssl_tls_connection_new(cx, 1, "example.test"));
+    phase2_fail(idris_openssl_tls_connection_new(sx, 0, ""));
+    phase2_ok(idris_openssl_tls_trust(cx, trust));
+    phase2_fail(idris_openssl_trust_add(trust, ca)); /* frozen */
+    phase2_fail(idris_openssl_tls_identity(sx, sc, ckey, chain));
+    phase2_ok(idris_openssl_tls_identity(sx, sc, skey, chain));
+    phase2_fail(idris_openssl_tls_alpn(cx, invalid, sizeof invalid));
+    phase2_ok(idris_openssl_tls_alpn(cx, protocols, sizeof protocols));
+    phase2_ok(idris_openssl_tls_alpn(sx, protocols, sizeof protocols));
+    /* SSL_CTX retains independent references after all input handles close. */
+    idris_openssl_cert_free(ic);
+    void *c = phase2_value(idris_openssl_tls_connection_new(cx, 1, "example.test"));
+    void *s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    phase2_fail(idris_openssl_tls_alpn(cx, other, sizeof other));
+    phase2_fail(idris_openssl_tls_write(c, "x", 1));
+    assert(tls_handshake_pair(c, s));
+    unsigned char info[4096];
+    uint64_t n = pkey_number(idris_openssl_tls_info(c, 0, info, sizeof info));
+    assert(n == 7 && memcmp(info, "TLSv1.3", n) == 0);
+    n = pkey_number(idris_openssl_tls_info(c, 1, info, sizeof info));
+    assert(n > 0);
+    n = pkey_number(idris_openssl_tls_info(c, 2, info, sizeof info));
+    assert(n == 2 && !memcmp(info, "h2", n));
+    assert(pkey_number(idris_openssl_tls_verify_code(c)) == 0);
+    n = pkey_number(idris_openssl_tls_peer_cert(c, 0, info, sizeof info));
+    void *pc = phase2_value(idris_openssl_cert_import(lib, 0, info, n));
+    assert(pkey_number(idris_openssl_cert_matches(pc, skey)) == 1);
+    idris_openssl_cert_free(pc);
+    tls_test_payload(c, s);
+    tls_test_shutdown(c, s);
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    /* Reuse the immutable context for a new connection and IP checking. */
+    c = phase2_value(idris_openssl_tls_connection_new(cx, 2, "127.0.0.1"));
+    s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    assert(tls_handshake_pair(c, s));
+    phase2_ok(idris_openssl_tls_input_eof(c));
+    phase2_fail(idris_openssl_tls_read(c, info, sizeof info));
+    phase2_fail(idris_openssl_tls_write(c, "x", 1));
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    /* A changed AEAD record must not expose plaintext to the caller. */
+    c = phase2_value(idris_openssl_tls_connection_new(cx, 1, "example.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    assert(tls_handshake_pair(c, s));
+    assert(pkey_number(idris_openssl_tls_write(c, "secret", 6)) == 6);
+    n = pkey_number(idris_openssl_tls_drain(c, info, sizeof info));
+    assert(n > 6);
+    info[n-1] ^= 1;
+    assert(pkey_number(idris_openssl_tls_feed(s, info, n)) == n);
+    memset(info, 0xa5, sizeof info);
+    phase2_fail(idris_openssl_tls_read(s, info, sizeof info));
+    for (size_t j = 0; j < sizeof info; ++j) assert(info[j] == 0xa5);
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    c = phase2_value(idris_openssl_tls_connection_new(cx, 1, "wrong.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    assert(!tls_handshake_pair(c, s));
+    assert(pkey_number(idris_openssl_tls_verify_code(c)) == X509_V_ERR_HOSTNAME_MISMATCH);
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    void *bad = phase2_value(idris_openssl_tls_context_new(lib, 0, 1));
+    phase2_ok(idris_openssl_tls_trust(bad, empty));
+    c = phase2_value(idris_openssl_tls_connection_new(bad, 1, "example.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    assert(!tls_handshake_pair(c, s));
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    idris_openssl_tls_context_free(bad);
+    bad = phase2_value(idris_openssl_tls_context_new(lib, 0, 0));
+    phase2_ok(idris_openssl_tls_trust(bad, trust));
+    phase2_ok(idris_openssl_tls_alpn(bad, other, sizeof other));
+    c = phase2_value(idris_openssl_tls_connection_new(bad, 1, "example.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(sx, 0, ""));
+    assert(!tls_handshake_pair(c, s));
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    idris_openssl_tls_context_free(bad);
+    /* Mutual TLS: a server requiring a certificate rejects a bare client. */
+    void *mx = phase2_value(idris_openssl_tls_context_new(lib, 2, 2));
+    phase2_ok(idris_openssl_tls_identity(mx, sc, skey, chain));
+    phase2_ok(idris_openssl_tls_trust(mx, trust));
+    void *bare = phase2_value(idris_openssl_tls_context_new(lib, 0, 2));
+    phase2_ok(idris_openssl_tls_trust(bare, trust));
+    c = phase2_value(idris_openssl_tls_connection_new(bare, 1, "example.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(mx, 0, ""));
+    assert(!tls_handshake_pair(c, s));
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    idris_openssl_tls_context_free(bare);
+    void *mc = phase2_value(idris_openssl_tls_context_new(lib, 0, 2));
+    phase2_ok(idris_openssl_tls_trust(mc, trust));
+    phase2_ok(idris_openssl_tls_identity(mc, cc, ckey, emptychain));
+    c = phase2_value(idris_openssl_tls_connection_new(mc, 1, "example.test"));
+    s = phase2_value(idris_openssl_tls_connection_new(mx, 0, ""));
+    assert(tls_handshake_pair(c, s));
+    n = pkey_number(idris_openssl_tls_info(c, 0, info, sizeof info));
+    assert(n == 7 && !memcmp(info, "TLSv1.2", n));
+    n = pkey_number(idris_openssl_tls_peer_cert(s, 0, info, sizeof info));
+    pc = phase2_value(idris_openssl_cert_import(lib, 0, info, n));
+    assert(pkey_number(idris_openssl_cert_matches(pc, ckey)) == 1);
+    idris_openssl_cert_free(pc);
+    idris_openssl_tls_connection_free(c);
+    idris_openssl_tls_connection_free(s);
+    idris_openssl_tls_context_free(mc);
+    idris_openssl_tls_context_free(mx);
+    idris_openssl_tls_context_free(cx);
+    idris_openssl_tls_context_free(sx);
+    idris_openssl_chain_free(emptychain);
+    idris_openssl_chain_free(chain);
+    idris_openssl_trust_free(empty);
+    idris_openssl_trust_free(trust);
+    idris_openssl_pkey_free(ckey);
+    idris_openssl_pkey_free(skey);
+    idris_openssl_cert_free(cc);
+    idris_openssl_cert_free(sc);
+    idris_openssl_cert_free(ca);
+    X509_free(client_cert); X509_free(server_cert); X509_free(inter); X509_free(root);
+    EVP_PKEY_free(ck); EVP_PKEY_free(sk); EVP_PKEY_free(ik); EVP_PKEY_free(rk);
+    idris_openssl_context_free(lib);
+}
+
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 6);
+    assert(idris_openssl_abi() == 7);
     phase2_tests();
     phase3_tests();
     phase4_tests();
+    phase5_tests();
     assert(idris_openssl_version());
     assert(idris_openssl_random(a, sizeof a, 0) == 0);
     assert(idris_openssl_random(b, sizeof b, 1) == 0);

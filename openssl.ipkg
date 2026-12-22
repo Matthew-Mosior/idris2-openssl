@@ -25,6 +25,7 @@ modules    = Crypto.OpenSSL
            , System.OpenSSL.Internal.Resource
            , System.OpenSSL.Error
            , System.OpenSSL.Scope
+           , System.OpenSSL.TLS
            , System.OpenSSL.Prim
            , System.OpenSSL.Provider
 prebuild   = "make -C support"

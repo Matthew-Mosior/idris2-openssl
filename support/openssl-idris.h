@@ -89,4 +89,25 @@ const char *idris_openssl_verify_reason(uint32_t);
 void *idris_openssl_private_import_clear(void *, int, int, const void *, uint64_t);
 void *idris_openssl_private_export_clear(void *, int, void *, uint64_t);
 void *idris_openssl_trust_file(void *, const char *);
+/* Phase 5 TLS contexts and bounded memory BIO transport. */
+void *idris_openssl_tls_context_new(void *, int, int);
+void idris_openssl_tls_context_free(void *);
+void *idris_openssl_tls_trust(void *, void *);
+void *idris_openssl_tls_identity(void *, void *, void *, void *);
+void *idris_openssl_tls_alpn(void *, const void *, uint64_t);
+void *idris_openssl_tls_connection_new(void *, int, const char *);
+void idris_openssl_tls_connection_free(void *);
+void *idris_openssl_tls_handshake(void *);
+void *idris_openssl_tls_write(void *, const void *, uint64_t);
+void *idris_openssl_tls_resume_write(void *);
+void *idris_openssl_tls_read(void *, void *, uint64_t);
+void *idris_openssl_tls_feed(void *, const void *, uint64_t);
+void *idris_openssl_tls_drain(void *, void *, uint64_t);
+void *idris_openssl_tls_feed_capacity(void *);
+void *idris_openssl_tls_input_eof(void *);
+void *idris_openssl_tls_shutdown(void *);
+void *idris_openssl_tls_info(void *, int, void *, uint64_t);
+void *idris_openssl_tls_peer_cert(void *, int, void *, uint64_t);
+void *idris_openssl_tls_verify_code(void *);
+void *idris_openssl_tls_feed_at(void *, const void *, uint64_t, uint64_t, uint64_t);
 #endif
