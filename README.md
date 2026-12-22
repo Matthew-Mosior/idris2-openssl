@@ -57,7 +57,11 @@ Chez executable application directory.
 - Scoped RSA, elliptic curve, EdDSA, XDH and post-quantum keys.
 - RSA-PSS, ECDSA, EdDSA and ML-DSA signatures.
 - RSA-OAEP secret encryption, ECDH/XDH and ML-KEM.
-- Public-only key import/export using DER SubjectPublicKeyInfo.
+- Public key import/export using DER and PEM SubjectPublicKeyInfo.
+- Clear and password-encrypted PKCS#8 private key import/export.
+- Scoped X.509 certificates, trust stores and untrusted chains.
+- Strict certificate path, TLS purpose and DNS/IP identity validation.
+- Certificate metadata, public key extraction and SHA-256 fingerprints.
 
 ## Architecture
 
@@ -71,6 +75,9 @@ flowchart TD
     C --> F[Internal.Resource]
     B --> F
     A --> M[Digest / MAC / Cipher / KDF / PKey]
+    A --> N[Encoding / X509]
+    N --> F
+    N --> D
     M --> F
     M --> D
     A --> K[Scope]
@@ -106,6 +113,8 @@ The shim is responsible for:
 - EVP digest, MAC, authenticated cipher and KDF operations.
 - EVP_PKEY generation, public key validation, signature operations,
   RSA-OAEP encryption, key agreement and encapsulation.
+- Single-object PEM/DER parsing, PKCS#8 encoding and key validation.
+- X.509 parsing, trust store and chain management, path and name checks.
 - Transfer of native allocation results across the FFI boundary.
 
 ```mermaid
@@ -225,7 +234,7 @@ handles are rejected by the safe API.
 | `Crypto.OpenSSL.Secret` | `SecretBuffer`, `SecretStorage`, `withSecret` |
 | | `initializeSecureHeap`, `withSecretM` |
 | | `randomSecret`, `randomSecretIn`, `clearSecret`, `copySecret` |
-| | `secretEqual` |
+| | `secretEqual`, `copySecretToArray` |
 | `System.OpenSSL.Capabilities` | `initialize`, `version`, `abiVersion` |
 | `System.OpenSSL.Context` | `LibraryContext`, `withContext` |
 | `System.OpenSSL.Provider` | `probeProvider`, `withProvider` |
@@ -245,10 +254,25 @@ handles are rejected by the safe API.
 | | `sign`, `verify`, `Agreement`, `deriveSharedSecret` |
 | | `KEM`, `encapsulate`, `decapsulate` |
 | | `OAEP`, `encryptOAEP`, `decryptOAEP` |
+| | `withPublicKeyEncoded`, `exportPublicKeyEncoded` |
+| | `withPrivateKeyEncoded`, `exportPrivateKeyEncoded` |
+| | `withEncryptedPrivateKey`, `exportEncryptedPrivateKey` |
+| `Crypto.OpenSSL.Encoding` | `EncodingFormat` (`DER`, `PEM`) |
+| `Crypto.OpenSSL.X509` | `Certificate`, `TrustStore`, `CertificateChain` |
+| | `withCertificate`, `exportCertificate`, `certificateField` |
+| | `CertificateField`, `certificateFingerprint` |
+| | `exportCertificatePublicKey`, `certificateMatchesKey` |
+| | `TrustSource`, `withTrustStore`, `addTrustedCertificate` |
+| | `loadTrustFile`, `withCertificateChain`, `addIntermediate` |
+| | `ValidationPurpose`, `ValidationResult`, `verifyCertificate` |
+| | `verificationReason` |
 | `System.OpenSSL.Scope` | `openssl`, `withContextE`, `withProviderE` |
 | | `withSecretE` |
 | | `withDigestE`, `withMACE` |
 | | `withPrivateKeyE`, `withPublicKeyE`, `withImportedPublicKeyE` |
+| | `withPublicKeyEncodedE`, `withPrivateKeyEncodedE` |
+| | `withEncryptedPrivateKeyE`, `withCertificateE` |
+| | `withTrustStoreE`, `withCertificateChainE` |
 | `System.OpenSSL.Prim` | Raw, unsafe C FFI |
 
 ### Random byte generation
@@ -463,7 +487,7 @@ failures. Diagnostic text is not included in default error rendering:
 indiscriminately. Once copied into Idris2 strings it cannot be reliably
 scrubbed. The C snapshot is released after extraction.
 
-The native shim ABI is now 5. Legacy raw scalar-returning entry points
+The native shim ABI is now 6. Legacy raw scalar-returning entry points
 still report only the first error code, high-level operations use the
 new result-returning variants.
 
@@ -626,10 +650,10 @@ into the local library context. Import does not authenticate the peer.
 An 8192-byte destination is sufficient for the supported standard
 public key encodings, including ML-DSA and ML-KEM.
 
-Private key serialization, PEM, certificate handling and trust
-validation are not exposed yet. Private keys reside in provider-managed
-memory, they are released with `EVP_PKEY_free`, but that does not
-guarantee that all provider-internal key material uses the secure heap.
+PEM public keys and PKCS#8 private keys use the encoding API described
+below. Private keys reside in provider-managed memory and are released
+with `EVP_PKEY_free`, which does not guarantee that all provider-internal
+key material uses the secure heap.
 
 #### Signatures
 
@@ -716,6 +740,165 @@ controlled by this policy. Operations are synchronous and managed
 scopes remain sequential, with the same cancellation limitations as
 other EVP operations.
 
+### Key encoding
+
+`Crypto.OpenSSL.Encoding` defines `EncodingFormat` with the constructors
+`DER` and `PEM`. The Phase 3 DER public-key API remains available.
+`withPublicKeyEncoded` and `exportPublicKeyEncoded` extend it to PEM.
+The only supported public-key format is SubjectPublicKeyInfo.
+
+`withPrivateKeyEncoded` and `exportPrivateKeyEncoded` import and export
+clear PKCS#8 keys using managed `SecretBuffer` values. Unencrypted key
+bytes are never returned as Idris strings or ordinary C arrays. On
+successful export, unused bytes in the secret destination are cleared.
+`copySecretToArray` provides an explicit way to transfer a secret into
+a caller-owned scrubbable array for further I/O. Release that array with
+`frees1` and avoid retaining unmanaged copies.
+
+`withEncryptedPrivateKey` and `exportEncryptedPrivateKey` support
+password-encrypted PKCS#8. The password is an indexed managed binary
+secret (including embedded zero bytes), it is never passed as a
+NUL-terminated string or requested interactively.
+
+The encryption policy is PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC.
+Export generates a random 16-byte salt and requires between 100,000 and
+10,000,000 iterations. Import accepts the same algorithm combination,
+with 8-64 byte salts and 1-10,000,000 iterations, to bound the native
+work factor before decryption. Choose a strong password and calibrate
+the export cost to your application, imports may still be expensive.
+PKCS#8 CBC encryption does not provide authenticated encryption.
+
+```mermaid
+flowchart TD
+    A[PrivateKey alg] --> B[PKCS8 private key info]
+    B --> C{Encrypted?}
+    C -->|No| D[DER or PEM in SecretBuffer]
+    C -->|Yes| E[PBKDF2 and AES-256-CBC]
+    F[SecretBuffer password] --> E
+    E --> G[Encrypted DER or PEM in CArray]
+    D --> H[Scrub native temporary encoding]
+    G --> H
+```
+
+All encoded operations consume or produce an exact occupied prefix.
+New encoded-input APIs limit each object to 16 MiB.
+DER inputs must be completely consumed. PEM accepts one correctly
+labelled object and surrounding ASCII whitespace, but rejects
+unexpected headers, concatenated objects and trailing non-whitespace.
+Legacy PKCS#1, SEC1 and traditional encrypted PEM are not exposed.
+Imports validate the requested algorithm, RSA modulus size or curve,
+and private keys undergo OpenSSL private and pairwise checks.
+
+The shim clears its private-key staging allocations and owned PKCS#8
+private octets before release. Clear exports into secure destinations
+use secure-heap DER staging and secure memory BIOs for PEM output.
+This does not guarantee secure allocation or scrubbing of every
+OpenSSL-internal or provider-internal temporary allocation. Encoded
+keys remain sensitive even when password-encrypted.
+
+### X.509 certificates and trust
+
+`Crypto.OpenSSL.X509` exposes managed `Certificate`, `TrustStore` and
+`CertificateChain` handles. These remain tied to an explicitly managed
+library context. Certificate import parses one DER or PEM certificate,
+it does not verify trust, validity or peer identity.
+
+The certificate API supports:
+
+- DER and PEM import/export.
+- RFC 2253 subject and issuer names.
+- ISO-8601 validity dates and hexadecimal serial numbers.
+- SHA-256 fingerprints and SubjectPublicKeyInfo extraction.
+- Matching a certificate with a managed private key.
+
+Certificate display fields are returned as byte prefixes in caller-owned
+arrays, not NUL-terminated strings. A certificate subject or a matching
+private key is not proof of trust. Public key extraction may be followed
+by `withPublicKeyEncoded` for a typed public-key handle.
+
+#### Trust stores and intermediate chains
+
+`withTrustStore ctx ExplicitTrust` creates an empty store, add only
+explicitly authorized anchors using `addTrustedCertificate`. Alternatively,
+`DefaultTrustPaths` loads OpenSSL's configured CA locations. It does not
+promise integration with an operating system keychain or that default
+locations contain any anchors. `loadTrustFile` loads a trusted local CA
+bundle, discard the store if loading fails since it can be partially
+populated. Paths and trust anchors must come from trusted configuration.
+
+`withCertificateChain` constructs an untrusted intermediate certificate
+collection, limited to 64 entries. `addIntermediate` never grants trust.
+The store and chain retain their own references to added certificates,
+the original certificate handles may close before validation. All
+objects must belong to the same library context.
+
+```mermaid
+flowchart TD
+    A[Trusted CA configuration] --> B[X509_STORE]
+    C[Peer intermediate certificates] --> D[Untrusted chain]
+    E[Peer leaf certificate] --> F[X509_STORE_CTX]
+    B --> F
+    D --> F
+    G[Purpose and reference identity] --> F
+    F --> H{X509_verify_cert}
+    H -->|Valid| I[Verified]
+    H -->|Rejected| J[Error code and depth]
+    H -->|Operational failure| K[OpenSSLError]
+```
+
+#### Certificate validation
+
+```idris
+public export
+data ValidationPurpose = PathOnly | ServerDNS String | ServerIP String
+                       | ClientCertificate
+
+public export
+data ValidationResult = Verified | Rejected Bits32 Bits32
+```
+
+`verifyCertificate` validates the path under current system time,
+strict X.509 rules, authentication security level 2 and a maximum
+intermediate depth of eight. `ServerDNS` and `ServerIP` also check TLS
+server purpose and the supplied reference identity. DNS matching uses
+subject alternative names only (no common-name fallback), without
+partial-label wildcards. Supply ASCII DNS A-labels or canonical IP
+addresses, rather than names taken from the peer certificate.
+`ClientCertificate` checks TLS client purpose but not an application
+identity. `PathOnly` performs path validation without a TLS purpose
+or reference identity, it is not server authentication.
+
+```idris
+import Crypto.OpenSSL
+import Data.C.Array
+
+checkServer : {n, m : Nat} -> CArray World n Bits8 -> Bits64
+           -> CArray World m Bits8 -> Bits64
+           -> F1 World (Either OpenSSLError ValidationResult)
+checkServer root rootLen leaf leafLen = withContext $ \ctx =>
+  withTrustStore ctx ExplicitTrust $ \store =>
+    withCertificateChain ctx $ \chain =>
+      withCertificate ctx DER root rootLen $ \ca, t =>
+        let rc # t := addTrustedCertificate store ca t
+         in case rc of
+              Left e => Left e # t
+              Right () =>
+                withCertificate ctx DER leaf leafLen
+                  (\cert => verifyCertificate store chain cert
+                    (ServerDNS "example.test")) t
+```
+
+A rejected path returns `Right (Rejected code depth)`, distinct from
+a native operational `Left OpenSSLError`. `verificationReason` resolves
+the OpenSSL rejection code. Applications must accept only
+`Right Verified`, and must not interpret successful parsing as trust.
+This API does not perform revocation checks (CRL or OCSP), AIA fetching,
+certificate transparency, network I/O or TLS handshakes.
+
+All new scopes inherit the existing sequential resource rules. The
+corresponding Elin scopes release resources on typed failures. Private
+key encoding and X.509 operations are synchronous.
+
 ### Limitations
 
 Managed resources are currently intended for sequential computations
@@ -738,32 +921,3 @@ resource management guarantees provided by the high-level API.
 make -C support test-c
 pack test openssl
 ```
-
-Native tests cover initialization, random output, equality, scrubbing,
-empty buffers, invalid pointers, provider failures, persistent library
-contexts, nested provider lifecycles, context-aware random generation and
-native allocation-result handling, complete error frames, zeroed secret
-allocations, secure heap exhaustion and random failure scrubbing.
-
-Idris2 tests cover initialization, capabilities, provider probes, scoped
-library contexts, nested providers, typed callback failures and rejection
-of escaped resource handles. Additional tests cover secret buffer
-equality, closed secret handles, native error stacks, nested Elin
-scopes and invalidation following a typed exception. Tests also cover
-scrubbable array random generation, cleansing, equality and copying into
-managed secret buffers.
-
-Additional native tests include known-answer vectors for SHA-2, SHA-3,
-SHAKE, HMAC, CMAC, KMAC, AES-GCM, ChaCha20-Poly1305, HKDF, PBKDF2,
-scrypt and Argon2id, plus invalid lengths, finalized contexts,
-tampered tags, ciphertext, nonces and AAD, secure KDF output,
-and unchanged output on failed authentication or derivation.
-
-Idris2 integration tests exercise the digest API, escaped digest
-handles, MAC verification, authenticated encryption and managed
-HKDF output.  These tests also cover all supported key parameter sets, public-key
-DER round trips and rejection, an RFC 8032 Ed25519 verification vector,
-signatures and wrong-key verification,
-RSA-OAEP, ECDH/XDH, ML-KEM implicit rejection, failed-output preservation
-and secure-heap scratch cleanup. Idris2 tests exercise Ed25519, escaped
-key rejection, typed key-scope failure, RSA-OAEP, X25519 and ML-KEM.

@@ -1,6 +1,7 @@
 module Main
 
 import Crypto.OpenSSL
+import Fixtures
 import Data.C.Array
 import Data.C.Deref
 import Data.C.SizeOf
@@ -273,10 +274,109 @@ phase3KEMChecks t =
       () # t := free1 ct t
    in isTrueResult result # t
 
+||| Sign with an imported clear or encrypted PKCS#8 private key.
+phase4EncodingChecks : F1 World Bool
+phase4EncodingChecks t =
+  let msg # t := the (F1 World (CArray World 3 Bits8)) (calloc1 Bits8 3) t
+      sig # t := the (F1 World (CArray World 64 Bits8)) (calloc1 Bits8 64) t
+      enc # t := the (F1 World (CArray World 1024 Bits8)) (calloc1 Bits8 1024) t
+      result # t := withContext (\ctx =>
+        withPrivateKey ctx Ed25519 $ \key =>
+          withPublicKey key $ \pub =>
+            withSecret 1024 ClearedMemory $ \clear =>
+              withSecret 16 ClearedMemory $ \pass, t =>
+                let c # t := exportPrivateKeyEncoded PEM key clear t
+                    r # t := randomSecret pass t
+                    e # t := exportEncryptedPrivateKey DER key pass 100000 enc t
+                 in case (c, r, e) of
+                      (Right cl, Right (), Right el) =>
+                        withPrivateKeyEncoded ctx Ed25519 PEM clear cl (\k =>
+                          withEncryptedPrivateKey ctx Ed25519 DER enc el pass
+                            (\q, t =>
+                              let a # t := sign EdDSA25519 k msg sig t
+                                  b # t := sign EdDSA25519 q msg sig t
+                               in case (a, b) of
+                                    (Right _, Right n) =>
+                                      verify EdDSA25519 pub msg sig n t
+                                    _ => Right False # t)) t
+                      _ => Right False # t) t
+      () # t := free1 msg t
+      () # t := free1 sig t
+      () # t := free1 enc t
+   in isTrueResult result # t
+
+verified : Either OpenSSLError ValidationResult -> Bool
+verified (Right Verified) = True
+verified _ = False
+
+rejected : Either OpenSSLError ValidationResult -> Bool
+rejected (Right (Rejected _ _)) = True
+rejected _ = False
+
+||| Verify key liveness without allocating a second copy of the fixture.
+checkClosedCertificate : {n : Nat} -> LibraryContext World
+                      -> CArray World n Bits8 -> Bits64
+                      -> CArray World 32 Bits8
+                      -> F1 World Bool
+checkClosedCertificate ctx src len fp t =
+  let escaped # t := withCertificate ctx DER src len
+                        (\cert, t => Right cert # t) t
+   in case escaped of
+        Left _ => False # t
+        Right cert =>
+          let closed # t := certificateFingerprint cert fp t
+           in case closed of
+                Left ResourceClosed => True # t
+                _ => False # t
+
+||| Validate a TLS server certificate with explicit trust and SAN identity.
+phase4CertificateChecks : F1 World Bool
+phase4CertificateChecks t =
+  let root # t := the (F1 World (CArray World (length rootCertificate) Bits8))
+                       (calloc1 Bits8 (length rootCertificate)) t
+      leaf # t := the (F1 World (CArray World (length leafCertificate) Bits8))
+                       (calloc1 Bits8 (length leafCertificate)) t
+      () # t := writeList rootCertificate root t
+      () # t := writeList leafCertificate leaf t
+      pem # t := the (F1 World (CArray World 2048 Bits8)) (calloc1 Bits8 2048) t
+      fp # t := the (F1 World (CArray World 32 Bits8)) (calloc1 Bits8 32) t
+      result # t := withContext (\ctx =>
+        withTrustStore ctx ExplicitTrust $ \store =>
+          withCertificateChain ctx $ \chain =>
+            withCertificate ctx DER leaf (cast (length leafCertificate)) $
+              \cert, t =>
+                let closed # t := checkClosedCertificate ctx leaf
+                                    (cast (length leafCertificate)) fp t
+                    untrusted # t := verifyCertificate store chain cert
+                                       (ServerDNS "example.test") t
+                    added # t := withCertificate ctx DER root
+                      (cast (length rootCertificate)) (addTrustedCertificate store) t
+                    good # t := verifyCertificate store chain cert
+                                  (ServerDNS "example.test") t
+                    ip # t := verifyCertificate store chain cert
+                                (ServerIP "127.0.0.1") t
+                    bad # t := verifyCertificate store chain cert
+                                 (ServerDNS "wrong.test") t
+                    f # t := certificateFingerprint cert fp t
+                    pemLen # t := exportCertificate PEM cert pem t
+                 in case (added, f, pemLen) of
+                      (Right (), Right (), Right n) =>
+                        withCertificate ctx PEM pem n (\copy, t =>
+                          let v # t := verifyCertificate store chain copy
+                                         (ServerDNS "example.test") t
+                           in Right (closed && rejected untrusted && verified good &&
+                                     verified ip && rejected bad && verified v) # t) t
+                      _ => Right False # t) t
+      () # t := free1 root t
+      () # t := free1 leaf t
+      () # t := free1 pem t
+      () # t := free1 fp t
+   in isTrueResult result # t
+
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))
-  check "ABI version" (!(abiVersion) == 5)
+  check "ABI version" (!(abiVersion) == 6)
   putStrLn !(version)
   check "default provider" (isSuccess !(probeProvider "default"))
   check "invalid provider" (not (isSuccess !(probeProvider "")))
@@ -369,4 +469,6 @@ main = do
     Just key => do
       closed <- runIO (checkClosedKey (Right key))
       check "Elin failure invalidated key" closed
+  check "PKCS8 clear and encrypted round trip" !(runIO phase4EncodingChecks)
+  check "X509 explicit trust and identity" !(runIO phase4CertificateChecks)
   putStrLn "OpenSSL Idris2 smoke tests passed"

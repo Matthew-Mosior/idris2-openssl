@@ -11,6 +11,9 @@
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
 #include <openssl/kdf.h>
 #include <openssl/core_names.h>
 #include <openssl/params.h>
@@ -34,7 +37,7 @@ uint64_t idris_openssl_init(void) {
     ERR_clear_error();
     return 0;
 }
-uint32_t idris_openssl_abi(void) { return 5; }
+uint32_t idris_openssl_abi(void) { return 6; }
 const char *idris_openssl_version(void) {
     return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -991,6 +994,621 @@ fail:
 done:
     free_scratch(tmp, (size_t)cap);
     EVP_PKEY_CTX_free(c);
+    ERR_clear_error();
+    return r;
+}
+
+/* Phase 4: exact-prefix DER and single-object PEM. No password prompts,
+ * legacy PEM encryption, arbitrary headers, or ignored trailing objects. */
+typedef struct {
+    const unsigned char *bytes;
+    size_t len;
+    unsigned char *owned;
+} encoded_input;
+
+static int ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int read_encoded(allocation_result *r, encoded_input *in, int format,
+                        const char *label, const void *data, uint64_t n,
+                        int secret) {
+    if (!data || !n || n > 16 * 1024 * 1024 ||
+        (format != 0 && format != 1)) {
+        r->status = 1; return 0;
+    }
+    in->bytes = data;
+    in->len = (size_t)n;
+    if (!format) return 1;
+    const unsigned char *p = data;
+    while (n && ascii_space(*p)) { ++p; --n; }
+    size_t l = strlen(label);
+    if (n < 16 + l || memcmp(p, "-----BEGIN ", 11) ||
+        memcmp(p + 11, label, l) || memcmp(p + 11 + l, "-----", 5)) {
+        r->status = 1; return 0;
+    }
+    /* Do not permit the PEM reader to skip an earlier malformed object,
+     * header, or non-base64 line while searching for another object. */
+    size_t pos = 16 + l;
+    if (pos < n && p[pos] == '\r') ++pos;
+    if (pos >= n || p[pos++] != '\n') { r->status = 1; return 0; }
+    int line_start = 1, found = 0;
+    for (; pos < n; ++pos) {
+        unsigned char c = p[pos];
+        if (line_start && n - pos >= 14 + l &&
+            !memcmp(p + pos, "-----END ", 9) &&
+            !memcmp(p + pos + 9, label, l) &&
+            !memcmp(p + pos + 9 + l, "-----", 5)) {
+            pos += 14 + l;
+            while (pos < n && ascii_space(p[pos])) ++pos;
+            found = pos == n;
+            break;
+        }
+        if (!( (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+               c == '=' || ascii_space(c))) break;
+        line_start = c == '\n';
+    }
+    if (!found) { r->status = 1; return 0; }
+    BIO *b = BIO_new_mem_buf(p, (int)n);
+    char *name = NULL, *header = NULL;
+    in->len = 0;
+    long len = 0;
+    unsigned int flags = PEM_FLAG_ONLY_B64;
+    if (secret) flags |= PEM_FLAG_SECURE;
+    if (!b || PEM_read_bio_ex(b, &name, &header, &in->owned, &len, flags) != 1) {
+        capture(r); goto done;
+    }
+    if (len <= 0 || !name || strcmp(name, label) || !header || *header) {
+        r->status = 1; goto done;
+    }
+    char tail[256];
+    int k;
+    while ((k = BIO_read(b, tail, sizeof tail)) > 0)
+        for (int i = 0; i < k; ++i)
+            if (!ascii_space((unsigned char)tail[i])) r->status = 1;
+    if (secret) OPENSSL_cleanse(tail, sizeof tail);
+    if (secret && CRYPTO_secure_allocated(data) &&
+        !CRYPTO_secure_allocated(in->owned)) r->status = 2;
+done:
+    if (len > 0) in->len = (size_t)len;
+    if (secret) {
+        OPENSSL_secure_free(name);
+        OPENSSL_secure_free(header);
+    } else {
+        OPENSSL_free(name);
+        OPENSSL_free(header);
+    }
+    BIO_free(b);
+    in->bytes = in->owned;
+    return r->status == 0;
+}
+
+static void release_encoded(encoded_input *in) {
+    if (in->owned) free_scratch(in->owned, in->len);
+}
+
+static void write_encoded(allocation_result *r, int format, const char *label,
+                          const unsigned char *der, size_t len,
+                          void *out, uint64_t cap, int secret) {
+    if ((format != 0 && format != 1) || !buffer_ok(out, cap)) {
+        r->status = 1; return;
+    }
+    if (!format) {
+        if (len > cap) r->status = 1;
+        else {
+            memcpy(out, der, len);
+            if (secret && cap > len)
+                OPENSSL_cleanse((unsigned char *)out + len, (size_t)cap - len);
+            r->number = len;
+        }
+        return;
+    }
+    BIO *b = BIO_new(secret && CRYPTO_secure_allocated(out)
+                     ? BIO_s_secmem() : BIO_s_mem());
+    char *p = NULL;
+    if (!b || PEM_write_bio(b, label, "", der, (long)len) <= 0) capture(r);
+    else {
+        long n = BIO_get_mem_data(b, &p);
+        if (n <= 0 || !p) capture(r);
+        else if ((uint64_t)n > cap) r->status = 1;
+        else if (secret && CRYPTO_secure_allocated(out) &&
+                 !CRYPTO_secure_allocated(p)) r->status = 2;
+        else {
+            memcpy(out, p, (size_t)n);
+            if (secret && cap > (uint64_t)n)
+                OPENSSL_cleanse((unsigned char *)out + n, (size_t)cap - n);
+            r->number = (uint64_t)n;
+        }
+    }
+    if (secret && b) {
+        long n = BIO_get_mem_data(b, &p);
+        if (p && n > 0) OPENSSL_cleanse(p, (size_t)n);
+    }
+    BIO_free(b);
+}
+
+void *idris_openssl_pkey_import_format(void *ctx, int kind, int format,
+                                      const void *src, uint64_t len) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    encoded_input in = {0};
+    if (!ctx || !key_spec(kind)) r->status = 1;
+    else if (read_encoded(r, &in, format, "PUBLIC KEY", src, len, 0))
+        decode_public(r, ctx, kind, in.bytes, in.len);
+    release_encoded(&in);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_pkey_export_format(void *p, int format,
+                                      void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    if (!h || h->private_key) { r->status = 1; return r; }
+    unsigned char *der = NULL;
+    int n = i2d_PUBKEY(h->key, &der);
+    if (n <= 0) capture(r);
+    else write_encoded(r, format, "PUBLIC KEY", der, (size_t)n, out, cap, 0);
+    OPENSSL_free(der);
+    ERR_clear_error();
+    return r;
+}
+
+/* The owned PKCS#8 object contains private octets, even when the final
+ * output is encrypted. Clear them before freeing the object. */
+static void clear_pkcs8(PKCS8_PRIV_KEY_INFO *p8) {
+    const unsigned char *key = NULL;
+    int len = 0;
+    if (p8 && PKCS8_pkey_get0(NULL, &key, &len, NULL, p8) && len > 0)
+        OPENSSL_cleanse((void *)key, (size_t)len);
+    PKCS8_PRIV_KEY_INFO_free(p8);
+}
+
+/* Bound KDF work before decryption of an untrusted PKCS#8 envelope.
+ * Accept PBES2/PBKDF2-HMAC-SHA256/AES-256-CBC only. */
+static int alg_nid(const X509_ALGOR *a) {
+    const ASN1_OBJECT *o = NULL;
+    if (!a) return NID_undef;
+    X509_ALGOR_get0(&o, NULL, NULL, a);
+    return OBJ_obj2nid(o);
+}
+
+static int bounded_pbes2(const X509_SIG *sig) {
+    const X509_ALGOR *alg = NULL;
+    const ASN1_OCTET_STRING *cipher = NULL;
+    X509_SIG_get0(sig, &alg, &cipher);
+    if (alg_nid(alg) != NID_pbes2 || !cipher ||
+        ASN1_STRING_length(cipher) <= 0) return 0;
+    const void *param = NULL;
+    int type = 0;
+    X509_ALGOR_get0(NULL, &type, &param, alg);
+    if (type != V_ASN1_SEQUENCE || !param) return 0;
+    const ASN1_STRING *seq = param;
+    if (ASN1_STRING_length(seq) <= 0) return 0;
+    const unsigned char *p = ASN1_STRING_get0_data(seq);
+    const unsigned char *end = p + ASN1_STRING_length(seq);
+    PBE2PARAM *pbe = d2i_PBE2PARAM(NULL, &p, end - p);
+    PBKDF2PARAM *kdf = NULL;
+    int ok = 0;
+    if (!pbe || p != end || alg_nid(pbe->keyfunc) != NID_id_pbkdf2 ||
+        alg_nid(pbe->encryption) != NID_aes_256_cbc) goto done;
+    X509_ALGOR_get0(NULL, &type, &param, pbe->encryption);
+    if (type != V_ASN1_OCTET_STRING || !param ||
+        ASN1_STRING_length(param) != 16) goto done;
+    X509_ALGOR_get0(NULL, &type, &param, pbe->keyfunc);
+    if (type != V_ASN1_SEQUENCE || !param) goto done;
+    seq = param;
+    if (ASN1_STRING_length(seq) <= 0) goto done;
+    p = ASN1_STRING_get0_data(seq);
+    end = p + ASN1_STRING_length(seq);
+    kdf = d2i_PBKDF2PARAM(NULL, &p, end - p);
+    if (!kdf || p != end || alg_nid(kdf->prf) != NID_hmacWithSHA256 ||
+        !kdf->salt || kdf->salt->type != V_ASN1_OCTET_STRING ||
+        !kdf->salt->value.octet_string) goto done;
+    int saltlen = ASN1_STRING_length(kdf->salt->value.octet_string);
+    int64_t iter = 0, keylen = 32;
+    if (saltlen < 8 || saltlen > 64 ||
+        !ASN1_INTEGER_get_int64(&iter, kdf->iter) ||
+        (kdf->keylength && !ASN1_INTEGER_get_int64(&keylen, kdf->keylength)))
+        goto done;
+    ok = iter >= 1 && iter <= 10000000 && keylen == 32;
+done:
+    PBKDF2PARAM_free(kdf);
+    PBE2PARAM_free(pbe);
+    return ok;
+}
+
+void *idris_openssl_private_import(void *ctx, int kind, int format,
+                                  const void *src, uint64_t len,
+                                  const void *pass, uint64_t passlen) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    encoded_input in = {0};
+    PKCS8_PRIV_KEY_INFO *p8 = NULL;
+    X509_SIG *enc = NULL;
+    EVP_PKEY *key = NULL;
+    EVP_PKEY_CTX *check = NULL;
+    int encrypted = pass != NULL;
+    if (!ctx || !key_spec(kind) || passlen > INT_MAX ||
+        (encrypted != (passlen != 0))) { r->status = 1; goto done; }
+    if (!read_encoded(r, &in, format,
+                      encrypted ? "ENCRYPTED PRIVATE KEY" : "PRIVATE KEY",
+                      src, len, !encrypted)) goto done;
+    const unsigned char *p = in.bytes;
+    if (encrypted) {
+        enc = d2i_X509_SIG(NULL, &p, (long)in.len);
+        if (!enc) goto fail;
+        if (p != in.bytes + in.len || !bounded_pbes2(enc)) {
+            r->status = 1; goto done;
+        }
+        p8 = PKCS8_decrypt_ex(enc, pass, (int)passlen, ctx, NULL);
+    } else {
+        p8 = d2i_PKCS8_PRIV_KEY_INFO(NULL, &p, (long)in.len);
+        if (p8 && p != in.bytes + in.len) { r->status = 1; goto done; }
+    }
+    if (!p8 || !(key = EVP_PKCS82PKEY_ex(p8, ctx, NULL))) goto fail;
+    if (!key_matches(key, kind)) { r->status = 1; goto done; }
+    check = EVP_PKEY_CTX_new_from_pkey(ctx, key, NULL);
+    if (!check || EVP_PKEY_private_check(check) != 1 ||
+        EVP_PKEY_pairwise_check(check) != 1) goto fail;
+    store_key(r, ctx, key, kind, 1);
+    key = NULL;
+    goto done;
+fail:
+    capture(r);
+done:
+    EVP_PKEY_CTX_free(check);
+    EVP_PKEY_free(key);
+    clear_pkcs8(p8);
+    X509_SIG_free(enc);
+    release_encoded(&in);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_private_export(void *p, int format,
+                                  const void *pass, uint64_t passlen,
+                                  uint32_t iterations, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    pkey_handle *h = p;
+    int encrypted = pass != NULL;
+    PKCS8_PRIV_KEY_INFO *p8 = NULL;
+    X509_SIG *enc = NULL;
+    EVP_CIPHER *cipher = NULL;
+    unsigned char *der = NULL;
+    int n = 0;
+    if (!h || !h->private_key || !buffer_ok(out, cap) || passlen > INT_MAX ||
+        encrypted != (passlen != 0) || (!encrypted && iterations) ||
+        (encrypted && (iterations < 100000 || iterations > 10000000)) ||
+        (format != 0 && format != 1)) { r->status = 1; goto done; }
+    if (!(p8 = EVP_PKEY2PKCS8(h->key))) goto fail;
+    if (encrypted) {
+        cipher = EVP_CIPHER_fetch(h->ctx, "AES-256-CBC", NULL);
+        if (!cipher) goto fail;
+        enc = PKCS8_encrypt_ex(-1, cipher, pass, (int)passlen, NULL, 16,
+                               (int)iterations, p8, h->ctx, NULL);
+        if (!enc) goto fail;
+        n = i2d_X509_SIG(enc, NULL);
+    } else n = i2d_PKCS8_PRIV_KEY_INFO(p8, NULL);
+    if (n <= 0) goto fail;
+    der = encrypted ? OPENSSL_malloc((size_t)n) : pkey_scratch(out, (size_t)n);
+    if (!der) goto fail;
+    unsigned char *q = der;
+    if ((encrypted ? i2d_X509_SIG(enc, &q) : i2d_PKCS8_PRIV_KEY_INFO(p8, &q))
+        != n) goto fail;
+    write_encoded(r, format, encrypted ? "ENCRYPTED PRIVATE KEY" : "PRIVATE KEY",
+                  der, (size_t)n, out, cap, !encrypted);
+    goto done;
+fail:
+    capture(r);
+done:
+    if (der) free_scratch(der, (size_t)n);
+    EVP_CIPHER_free(cipher);
+    X509_SIG_free(enc);
+    clear_pkcs8(p8);
+    ERR_clear_error();
+    return r;
+}
+
+/* Certificates and independent reference-counted trust/chain containers. */
+typedef struct { OSSL_LIB_CTX *ctx; X509 *cert; } cert_handle;
+typedef struct { OSSL_LIB_CTX *ctx; X509_STORE *store; } trust_handle;
+typedef struct { OSSL_LIB_CTX *ctx; STACK_OF(X509) *certs; } chain_handle;
+
+void *idris_openssl_cert_import(void *ctx, int format,
+                               const void *src, uint64_t len) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    encoded_input in = {0};
+    X509 *x = NULL;
+    if (!ctx) { r->status = 1; goto done; }
+    if (!read_encoded(r, &in, format, "CERTIFICATE", src, len, 0)) goto done;
+    x = X509_new_ex(ctx, NULL);
+    const unsigned char *p = in.bytes;
+    if (!x || !d2i_X509(&x, &p, (long)in.len)) goto fail;
+    if (p != in.bytes + in.len) { r->status = 1; goto done; }
+    cert_handle *h = OPENSSL_malloc(sizeof *h);
+    if (!h) goto fail;
+    *h = (cert_handle){ctx, x};
+    r->value = h;
+    x = NULL;
+    goto done;
+fail:
+    capture(r);
+done:
+    X509_free(x);
+    release_encoded(&in);
+    ERR_clear_error();
+    return r;
+}
+
+void idris_openssl_cert_free(void *p) {
+    cert_handle *h = p;
+    if (h) { X509_free(h->cert); OPENSSL_free(h); }
+}
+
+void *idris_openssl_cert_export(void *p, int format, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    cert_handle *h = p;
+    if (!h) { r->status = 1; return r; }
+    unsigned char *der = NULL;
+    int n = i2d_X509(h->cert, &der);
+    if (n <= 0) capture(r);
+    else write_encoded(r, format, "CERTIFICATE", der, (size_t)n, out, cap, 0);
+    OPENSSL_free(der);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_cert_public(void *p, int format, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    cert_handle *h = p;
+    if (!h) { r->status = 1; return r; }
+    EVP_PKEY *key = X509_get_pubkey(h->cert);
+    unsigned char *der = NULL;
+    int n = key ? i2d_PUBKEY(key, &der) : -1;
+    if (n <= 0) capture(r);
+    else write_encoded(r, format, "PUBLIC KEY", der, (size_t)n, out, cap, 0);
+    OPENSSL_free(der);
+    EVP_PKEY_free(key);
+    ERR_clear_error();
+    return r;
+}
+
+/* RFC 2253 names, ISO-8601 validity, or serial in hexadecimal.
+ * Results are byte strings, not NUL-terminated C strings. */
+void *idris_openssl_cert_field(void *p, int field, void *out, uint64_t cap) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    cert_handle *h = p;
+    if (!h || field < 0 || field > 4 || !buffer_ok(out, cap)) {
+        r->status = 1; return r;
+    }
+    BIO *b = BIO_new(BIO_s_mem());
+    int ok = -1;
+    if (b) switch (field) {
+    case 0: ok = X509_NAME_print_ex(b, X509_get_subject_name(h->cert),
+                                   0, XN_FLAG_RFC2253); break;
+    case 1: ok = X509_NAME_print_ex(b, X509_get_issuer_name(h->cert),
+                                   0, XN_FLAG_RFC2253); break;
+    case 2: ok = ASN1_TIME_print_ex(b, X509_get0_notBefore(h->cert),
+                                   ASN1_DTFLGS_ISO8601) == 1 ? 0 : -1; break;
+    case 3: ok = ASN1_TIME_print_ex(b, X509_get0_notAfter(h->cert),
+                                   ASN1_DTFLGS_ISO8601) == 1 ? 0 : -1; break;
+    case 4: ok = i2a_ASN1_INTEGER(b, X509_get_serialNumber(h->cert)); break;
+    }
+    if (ok < 0) capture(r);
+    else {
+        char *q = NULL;
+        long n = BIO_get_mem_data(b, &q);
+        if (n < 0) capture(r);
+        else if ((uint64_t)n > cap) r->status = 1;
+        else {
+            if (n) memcpy(out, q, (size_t)n);
+            r->number = (uint64_t)n;
+        }
+    }
+    BIO_free(b);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_cert_fingerprint(void *p, void *out) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    cert_handle *h = p;
+    if (!h || !out) { r->status = 1; return r; }
+    EVP_MD *md = EVP_MD_fetch(h->ctx, "SHA256", NULL);
+    unsigned char tmp[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    if (!md || X509_digest(h->cert, md, tmp, &n) != 1 || n != 32) capture(r);
+    else memcpy(out, tmp, 32);
+    EVP_MD_free(md);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_cert_matches(void *p, void *key) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    cert_handle *h = p;
+    pkey_handle *k = key;
+    if (!h || !k || !k->private_key || h->ctx != k->ctx) {
+        r->status = 1; return r;
+    }
+    EVP_PKEY *pub = X509_get_pubkey(h->cert);
+    int eq = pub ? EVP_PKEY_eq(pub, k->key) : -2;
+    if (eq == 1 || eq == 0 || eq == -1) r->number = eq == 1;
+    else capture(r);
+    EVP_PKEY_free(pub);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_trust_new(void *ctx, int defaults) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx || (defaults != 0 && defaults != 1)) { r->status = 1; return r; }
+    trust_handle *h = OPENSSL_zalloc(sizeof *h);
+    if (!h || !(h->store = X509_STORE_new()) ||
+        (defaults && X509_STORE_set_default_paths_ex(h->store, ctx, NULL) != 1)) {
+        capture(r);
+        if (h) { X509_STORE_free(h->store); OPENSSL_free(h); }
+    } else { h->ctx = ctx; r->value = h; }
+    ERR_clear_error();
+    return r;
+}
+
+void idris_openssl_trust_free(void *p) {
+    trust_handle *h = p;
+    if (h) { X509_STORE_free(h->store); OPENSSL_free(h); }
+}
+
+void *idris_openssl_trust_add(void *p, void *cert) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    trust_handle *h = p;
+    cert_handle *c = cert;
+    if (!h || !c || h->ctx != c->ctx) r->status = 1;
+    else if (X509_STORE_add_cert(h->store, c->cert) != 1) capture(r);
+    ERR_clear_error();
+    return r;
+}
+
+void *idris_openssl_chain_new(void *ctx) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    if (!ctx) { r->status = 1; return r; }
+    chain_handle *h = OPENSSL_zalloc(sizeof *h);
+    if (!h || !(h->certs = sk_X509_new_null())) {
+        capture(r); OPENSSL_free(h);
+    } else { h->ctx = ctx; r->value = h; }
+    ERR_clear_error();
+    return r;
+}
+
+void idris_openssl_chain_free(void *p) {
+    chain_handle *h = p;
+    if (h) { sk_X509_pop_free(h->certs, X509_free); OPENSSL_free(h); }
+}
+
+void *idris_openssl_chain_add(void *p, void *cert) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    chain_handle *h = p;
+    cert_handle *c = cert;
+    if (!h || !c || h->ctx != c->ctx || sk_X509_num(h->certs) >= 64)
+        r->status = 1;
+    else if (X509_up_ref(c->cert) != 1) capture(r);
+    else if (!sk_X509_push(h->certs, c->cert)) {
+        capture(r); X509_free(c->cert);
+    }
+    ERR_clear_error();
+    return r;
+}
+
+static int valid_dns(const char *s) {
+    if (!s || !*s || strlen(s) > 253) return 0;
+    size_t label = 0;
+    const char *p = s;
+    for (; *p; ++p) {
+        if (*p == '.') {
+            if (!label || p[-1] == '-') return 0;
+            label = 0; continue;
+        }
+        if (!( (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+               (*p >= '0' && *p <= '9') || (*p == '-' && label))) return 0;
+        if (++label > 63) return 0;
+    }
+    return label != 0 && p[-1] != '-';
+}
+
+/* A successful call returns zero for a verified path, or packed
+ * (error depth, X509_V_ERR_*) for rejection. Operational failures retain
+ * the original native error stack. DNS identity is SAN-only. */
+void *idris_openssl_cert_verify(void *store, void *chain, void *leaf,
+                               int purpose, const char *identity) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    trust_handle *h = store;
+    chain_handle *ch = chain;
+    cert_handle *c = leaf;
+    if (!h || !ch || !c || h->ctx != ch->ctx || h->ctx != c->ctx ||
+        purpose < 0 || purpose > 3 || !identity ||
+        (purpose == 1 && !valid_dns(identity)) ||
+        (purpose == 2 && !*identity) ||
+        ((purpose == 0 || purpose == 3) && *identity)) {
+        r->status = 1; return r;
+    }
+    X509_STORE_CTX *v = X509_STORE_CTX_new_ex(h->ctx, NULL);
+    if (!v || X509_STORE_CTX_init(v, h->store, c->cert, ch->certs) != 1)
+        goto fail;
+    X509_VERIFY_PARAM *param = X509_STORE_CTX_get0_param(v);
+    if (!param || X509_VERIFY_PARAM_set_flags(param, X509_V_FLAG_X509_STRICT) != 1)
+        goto fail;
+    X509_VERIFY_PARAM_set_auth_level(param, 2);
+    X509_VERIFY_PARAM_set_depth(param, 8);
+    if (purpose == 1 || purpose == 2) {
+        if (X509_STORE_CTX_set_purpose(v, X509_PURPOSE_SSL_SERVER) != 1) goto fail;
+        if (purpose == 1) {
+            X509_VERIFY_PARAM_set_hostflags(param,
+                X509_CHECK_FLAG_NEVER_CHECK_SUBJECT |
+                X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            if (X509_VERIFY_PARAM_set1_host(param, identity, 0) != 1) goto fail;
+        } else if (X509_VERIFY_PARAM_set1_ip_asc(param, identity) != 1) {
+            r->status = 1; goto done;
+        }
+    } else if (purpose == 3 &&
+               X509_STORE_CTX_set_purpose(v, X509_PURPOSE_SSL_CLIENT) != 1)
+        goto fail;
+    int rc = X509_verify_cert(v);
+    if (rc == 1) goto done;
+    if (rc == 0) {
+        int err = X509_STORE_CTX_get_error(v);
+        int depth = X509_STORE_CTX_get_error_depth(v);
+        if (err > 0 && err != X509_V_ERR_OUT_OF_MEM &&
+            err != X509_V_ERR_UNSPECIFIED && err != X509_V_ERR_INVALID_CALL &&
+            err != X509_V_ERR_STORE_LOOKUP && depth >= 0) {
+            r->number = ((uint64_t)(uint32_t)depth << 32) | (uint32_t)err;
+            goto done;
+        }
+    }
+fail:
+    capture(r);
+done:
+    X509_STORE_CTX_free(v);
+    ERR_clear_error();
+    return r;
+}
+
+const char *idris_openssl_verify_reason(uint32_t code) {
+    return X509_verify_cert_error_string((long)code);
+}
+
+/* Separate clear forms avoid constructing a null pointer in Idris. */
+void *idris_openssl_private_import_clear(void *ctx, int kind, int format,
+                                        const void *src, uint64_t len) {
+    return idris_openssl_private_import(ctx, kind, format, src, len, NULL, 0);
+}
+
+void *idris_openssl_private_export_clear(void *p, int format,
+                                        void *out, uint64_t cap) {
+    return idris_openssl_private_export(p, format, NULL, 0, 0, out, cap);
+}
+
+/* CA bundle paths are trusted application configuration, never peer input. */
+void *idris_openssl_trust_file(void *p, const char *file) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    trust_handle *h = p;
+    if (!h || !file || !*file) r->status = 1;
+    else if (X509_STORE_load_file_ex(h->store, file, h->ctx, NULL) != 1)
+        capture(r);
     ERR_clear_error();
     return r;
 }

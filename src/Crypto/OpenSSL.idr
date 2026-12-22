@@ -5,6 +5,8 @@ import public Crypto.OpenSSL.MAC
 import public Crypto.OpenSSL.Cipher
 import public Crypto.OpenSSL.KDF
 import public Crypto.OpenSSL.PKey
+import public Crypto.OpenSSL.Encoding
+import public Crypto.OpenSSL.X509
 import public Crypto.OpenSSL.Memory
 import public Crypto.OpenSSL.Random
 import public Crypto.OpenSSL.Secret

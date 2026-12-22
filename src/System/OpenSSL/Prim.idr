@@ -262,3 +262,117 @@ export
 %foreign "C:idris_openssl_pkey_oaep, openssl-idris"
 prim__pkeyOAEP : AnyPtr -> Int -> AnyPtr -> Bits64 -> AnyPtr -> Bits64
               -> PrimIO AnyPtr
+
+||| Decode a public key in DER or PEM.
+export
+%foreign "C:idris_openssl_pkey_import_format, openssl-idris"
+prim__publicImportFormat : AnyPtr -> Int -> Int -> AnyPtr -> Bits64
+                        -> PrimIO AnyPtr
+
+||| Encode a public key in DER or PEM.
+export
+%foreign "C:idris_openssl_pkey_export_format, openssl-idris"
+prim__publicExportFormat : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Import a clear PKCS#8 private key from managed secret storage.
+export
+%foreign "C:idris_openssl_private_import_clear, openssl-idris"
+prim__privateImportClear : AnyPtr -> Int -> Int -> AnyPtr -> Bits64
+                        -> PrimIO AnyPtr
+
+||| Export a clear PKCS#8 private key into managed secret storage.
+export
+%foreign "C:idris_openssl_private_export_clear, openssl-idris"
+prim__privateExportClear : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Import password-encrypted PKCS#8 without interactive prompting.
+export
+%foreign "C:idris_openssl_private_import, openssl-idris"
+prim__privateImportEncrypted : AnyPtr -> Int -> Int -> AnyPtr -> Bits64
+                            -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Export password-encrypted PKCS#8 using bounded PBKDF2 iterations.
+export
+%foreign "C:idris_openssl_private_export, openssl-idris"
+prim__privateExportEncrypted : AnyPtr -> Int -> AnyPtr -> Bits64 -> Bits32
+                            -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Parse a single DER or PEM certificate.
+export
+%foreign "C:idris_openssl_cert_import, openssl-idris"
+prim__certImport : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Release a native certificate.
+export
+%foreign "C:idris_openssl_cert_free, openssl-idris"
+prim__certFree : AnyPtr -> PrimIO ()
+
+||| Encode a certificate.
+export
+%foreign "C:idris_openssl_cert_export, openssl-idris"
+prim__certExport : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Encode a certificate's public key.
+export
+%foreign "C:idris_openssl_cert_public, openssl-idris"
+prim__certPublic : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Read a textual certificate field into an array.
+export
+%foreign "C:idris_openssl_cert_field, openssl-idris"
+prim__certField : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Compute a SHA-256 certificate fingerprint.
+export
+%foreign "C:idris_openssl_cert_fingerprint, openssl-idris"
+prim__certFingerprint : AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Compare a certificate's public key with a private key.
+export
+%foreign "C:idris_openssl_cert_matches, openssl-idris"
+prim__certMatches : AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Allocate an empty or default-path trust store.
+export
+%foreign "C:idris_openssl_trust_new, openssl-idris"
+prim__trustNew : AnyPtr -> Int -> PrimIO AnyPtr
+
+||| Release a trust store and its certificate references.
+export
+%foreign "C:idris_openssl_trust_free, openssl-idris"
+prim__trustFree : AnyPtr -> PrimIO ()
+
+||| Add an explicitly trusted certificate.
+export
+%foreign "C:idris_openssl_trust_add, openssl-idris"
+prim__trustAdd : AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Allocate an untrusted intermediate certificate chain.
+export
+%foreign "C:idris_openssl_chain_new, openssl-idris"
+prim__chainNew : AnyPtr -> PrimIO AnyPtr
+
+||| Release the chain and its certificate references.
+export
+%foreign "C:idris_openssl_chain_free, openssl-idris"
+prim__chainFree : AnyPtr -> PrimIO ()
+
+||| Add an intermediate without granting trust.
+export
+%foreign "C:idris_openssl_chain_add, openssl-idris"
+prim__chainAdd : AnyPtr -> AnyPtr -> PrimIO AnyPtr
+
+||| Verify a path, purpose and optional reference identity.
+export
+%foreign "C:idris_openssl_cert_verify, openssl-idris"
+prim__certVerify : AnyPtr -> AnyPtr -> AnyPtr -> Int -> String -> PrimIO AnyPtr
+
+||| Resolve an X.509 verification rejection code.
+export
+%foreign "C:idris_openssl_verify_reason, openssl-idris"
+prim__verifyReason : Bits32 -> PrimIO String
+
+||| Load explicitly configured trusted certificates from a CA file.
+export
+%foreign "C:idris_openssl_trust_file, openssl-idris"
+prim__trustFile : AnyPtr -> String -> PrimIO AnyPtr

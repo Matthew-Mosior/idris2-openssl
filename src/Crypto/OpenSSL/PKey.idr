@@ -1,6 +1,7 @@
 module Crypto.OpenSSL.PKey
 
 import Crypto.OpenSSL.Secret
+import Crypto.OpenSSL.Encoding
 import Data.C.Array
 import Data.Linear.Ref1
 import System.FFI
@@ -38,7 +39,7 @@ keyKind MLKEM512 = 13
 keyKind MLKEM768 = 14
 keyKind MLKEM1024 = 15
 
-||| Provider-managed key pair. Private bytes are not exposed.
+||| Provider-managed key pair. Clear encoding requires managed storage.
 export
 data PrivateKey : KeyAlgorithm -> Type where
   MkPrivateKey : LibraryContext World -> Resource World -> PrivateKey alg
@@ -52,10 +53,12 @@ releaseKey : AnyPtr -> F1 World (Either OpenSSLError ())
 releaseKey p t =
   let () # t := ffi (prim__pkeyFree p) t in Right () # t
 
-withPrivatePtr : PrivateKey alg
+||| Unsafe native borrowing for other bindings; do not retain the pointer.
+export
+unsafeWithPrivateKeyPtr : PrivateKey alg
               -> (AnyPtr -> F1 World (Either OpenSSLError a))
               -> F1 World (Either OpenSSLError a)
-withPrivatePtr (MkPrivateKey ctx r) use =
+unsafeWithPrivateKeyPtr (MkPrivateKey ctx r) use =
   unsafeWithContextPtr ctx $ \_ => withLive r use
 
 withPublicPtr : PublicKey alg
@@ -78,7 +81,7 @@ export
 withPublicKey : PrivateKey alg
              -> (PublicKey alg -> F1 World (Either OpenSSLError a))
              -> F1 World (Either OpenSSLError a)
-withPublicKey key@(MkPrivateKey ctx _) use = withPrivatePtr key $ \p =>
+withPublicKey key@(MkPrivateKey ctx _) use = unsafeWithPrivateKeyPtr key $ \p =>
   withResource (prim__pkeyPublic p) releaseKey
     (\r => use (MkPublicKey ctx r))
 
@@ -147,7 +150,7 @@ sign : {m, n : Nat} -> SignatureAlgorithm alg -> PrivateKey alg
     -> F1 World (Either OpenSSLError Bits64)
 sign _ key msg out t =
   if m > 4294967295 || n > 4294967295 then Left LengthOverflow # t
-  else withPrivatePtr key (\p => numberResult
+  else unsafeWithPrivateKeyPtr key (\p => numberResult
     (prim__pkeySign p (unsafeUnwrap msg) (cast m)
       (unsafeUnwrap out) (cast n))) t
 
@@ -181,7 +184,7 @@ export
 deriveSharedSecret : {n : Nat} -> Agreement alg n -> PrivateKey alg
                   -> PublicKey alg -> SecretBuffer n
                   -> F1 World (Either OpenSSLError ())
-deriveSharedSecret _ key peer out = withPrivatePtr key $ \p =>
+deriveSharedSecret _ key peer out = unsafeWithPrivateKeyPtr key $ \p =>
   withPublicPtr peer $ \q => unsafeWithSecretPtr out $ \o =>
     statusResult (prim__pkeyDerive p q o (cast n))
 
@@ -207,7 +210,7 @@ export
 decapsulate : {n : Nat} -> KEM alg n -> PrivateKey alg
            -> CArray World n Bits8 -> SecretBuffer 32
            -> F1 World (Either OpenSSLError ())
-decapsulate _ key cipher out = withPrivatePtr key $ \p =>
+decapsulate _ key cipher out = unsafeWithPrivateKeyPtr key $ \p =>
   unsafeWithSecretPtr out $ \o => statusResult
     (prim__pkeyKEM p 0 (unsafeUnwrap cipher) (cast n) o)
 
@@ -234,6 +237,90 @@ export
 decryptOAEP : {m, n : Nat} -> OAEP alg n -> PrivateKey alg
            -> CArray World n Bits8 -> SecretBuffer m
            -> F1 World (Either OpenSSLError ())
-decryptOAEP _ key cipher plain = withPrivatePtr key $ \p =>
+decryptOAEP _ key cipher plain = unsafeWithPrivateKeyPtr key $ \p =>
   unsafeWithSecretPtr plain $ \q => statusResult
     (prim__pkeyOAEP p 0 q (cast m) (unsafeUnwrap cipher) (cast n))
+
+||| Import SubjectPublicKeyInfo in DER or PEM into an opaque key.
+export
+withPublicKeyEncoded : {n : Nat} -> LibraryContext World
+                    -> (alg : KeyAlgorithm) -> EncodingFormat
+                    -> CArray World n Bits8 -> Bits64
+                    -> (PublicKey alg -> F1 World (Either OpenSSLError a))
+                    -> F1 World (Either OpenSSLError a)
+withPublicKeyEncoded ctx alg fmt src len use t =
+  if n > 4294967295 then Left LengthOverflow # t
+  else if len == 0 || len > cast n then Left InvalidArgument # t
+  else unsafeWithContextPtr ctx (\p =>
+    withResource
+      (prim__publicImportFormat p (keyKind alg) (encodingFlag fmt)
+        (unsafeUnwrap src) len) releaseKey
+      (\r => use (MkPublicKey ctx r))) t
+
+||| Export a public key, returning the occupied prefix length.
+export
+exportPublicKeyEncoded : {n : Nat} -> EncodingFormat -> PublicKey alg
+                      -> CArray World n Bits8
+                      -> F1 World (Either OpenSSLError Bits64)
+exportPublicKeyEncoded fmt key out t =
+  if n > 4294967295 then Left LengthOverflow # t
+  else withPublicPtr key (\p => numberResult
+    (prim__publicExportFormat p (encodingFlag fmt)
+      (unsafeUnwrap out) (cast n))) t
+
+||| Import a clear PKCS#8 key from an occupied managed secret prefix.
+export
+withPrivateKeyEncoded : {n : Nat} -> LibraryContext World
+                     -> (alg : KeyAlgorithm) -> EncodingFormat
+                     -> SecretBuffer n -> Bits64
+                     -> (PrivateKey alg -> F1 World (Either OpenSSLError a))
+                     -> F1 World (Either OpenSSLError a)
+withPrivateKeyEncoded ctx alg fmt src len use t =
+  if len == 0 || len > cast n then Left InvalidArgument # t
+  else unsafeWithContextPtr ctx (\c =>
+    unsafeWithSecretPtr src (\p =>
+      withResource
+        (prim__privateImportClear c (keyKind alg) (encodingFlag fmt) p len)
+        releaseKey (\r => use (MkPrivateKey ctx r)))) t
+
+||| Export clear PKCS#8 directly into managed storage.
+||| Only the returned prefix contains the encoded key.
+export
+exportPrivateKeyEncoded : {n : Nat} -> EncodingFormat -> PrivateKey alg
+                       -> SecretBuffer n
+                       -> F1 World (Either OpenSSLError Bits64)
+exportPrivateKeyEncoded fmt key out = unsafeWithPrivateKeyPtr key $ \p =>
+  unsafeWithSecretPtr out $ \q => numberResult
+    (prim__privateExportClear p (encodingFlag fmt) q (cast n))
+
+||| Import PBES2/PBKDF2-HMAC-SHA256/AES-256-CBC encrypted PKCS#8.
+||| The password is binary and never converted to an Idris String.
+export
+withEncryptedPrivateKey : {n, k : Nat} -> LibraryContext World
+                       -> (alg : KeyAlgorithm) -> EncodingFormat
+                       -> CArray World n Bits8 -> Bits64 -> SecretBuffer k
+                       -> (PrivateKey alg -> F1 World (Either OpenSSLError a))
+                       -> F1 World (Either OpenSSLError a)
+withEncryptedPrivateKey ctx alg fmt src len pass use t =
+  if n > 4294967295 then Left LengthOverflow # t
+  else if len == 0 || len > cast n then Left InvalidArgument # t
+  else unsafeWithContextPtr ctx (\c =>
+    unsafeWithSecretPtr pass (\p =>
+      withResource
+        (prim__privateImportEncrypted c (keyKind alg) (encodingFlag fmt)
+          (unsafeUnwrap src) len p (cast k))
+        releaseKey (\r => use (MkPrivateKey ctx r)))) t
+
+||| Export encrypted PKCS#8 with random salt and caller-selected
+||| PBKDF2 iterations in the range 100000 to 10000000.
+export
+exportEncryptedPrivateKey : {n, k : Nat} -> EncodingFormat
+                         -> PrivateKey alg -> SecretBuffer k -> Bits32
+                         -> CArray World n Bits8
+                         -> F1 World (Either OpenSSLError Bits64)
+exportEncryptedPrivateKey fmt key pass iter out t =
+  if n > 4294967295 then Left LengthOverflow # t
+  else unsafeWithPrivateKeyPtr key (\p =>
+    unsafeWithSecretPtr pass (\q => numberResult
+      (prim__privateExportEncrypted p (encodingFlag fmt) q (cast k) iter
+        (unsafeUnwrap out) (cast n)))) t

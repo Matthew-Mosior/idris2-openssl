@@ -14,6 +14,8 @@ modules    = Crypto.OpenSSL
            , Crypto.OpenSSL.Cipher
            , Crypto.OpenSSL.KDF
            , Crypto.OpenSSL.PKey
+           , Crypto.OpenSSL.Encoding
+           , Crypto.OpenSSL.X509
            , Crypto.OpenSSL.Memory
            , Crypto.OpenSSL.Random
            , Crypto.OpenSSL.Secret

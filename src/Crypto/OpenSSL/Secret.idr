@@ -131,3 +131,12 @@ secretEqual lhs rhs = unsafeWithSecretPtr lhs $ \p =>
           0 => Right False # t
           1 => Right True # t
           _ => Left InvalidArgument # t
+
+||| Explicitly copy a managed secret out to separately owned scrubbable
+||| storage. The destination must be released with frees1 by the caller.
+export
+copySecretToArray : {n : Nat} -> SecretBuffer n -> CArrayS World n Bits8
+                 -> F1 World (Either OpenSSLError ())
+copySecretToArray src dst = unsafeWithSecretPtr src $ \p, t =>
+  let rc # t := ffi (prim__secretCopy (unsafeUnwrap dst) p (cast n)) t
+   in fromStatus rc # t

@@ -4,6 +4,8 @@ import public Control.Monad.Elin
 import Crypto.OpenSSL.Digest
 import Crypto.OpenSSL.MAC
 import Crypto.OpenSSL.PKey
+import Crypto.OpenSSL.Encoding
+import Crypto.OpenSSL.X509
 import Crypto.OpenSSL.Secret
 import Data.C.Array
 import System.OpenSSL.Context
@@ -80,3 +82,58 @@ withImportedPublicKeyE : {n : Nat} -> LibraryContext World
                       -> Elin World [OpenSSLError] a
 withImportedPublicKeyE ctx alg der len use =
   openssl (withImportedPublicKey ctx alg der len (asF1 . use))
+
+||| Scope an encoded public key with typed exception handling.
+export
+withPublicKeyEncodedE : {n : Nat} -> LibraryContext World
+                     -> (alg : KeyAlgorithm) -> EncodingFormat
+                     -> CArray World n Bits8 -> Bits64
+                     -> (PublicKey alg -> Elin World [OpenSSLError] a)
+                     -> Elin World [OpenSSLError] a
+withPublicKeyEncodedE ctx alg fmt src len use =
+  openssl (withPublicKeyEncoded ctx alg fmt src len (asF1 . use))
+
+||| Scope a clear PKCS#8 private key with typed exception handling.
+export
+withPrivateKeyEncodedE : {n : Nat} -> LibraryContext World
+                      -> (alg : KeyAlgorithm) -> EncodingFormat
+                      -> SecretBuffer n -> Bits64
+                      -> (PrivateKey alg -> Elin World [OpenSSLError] a)
+                      -> Elin World [OpenSSLError] a
+withPrivateKeyEncodedE ctx alg fmt src len use =
+  openssl (withPrivateKeyEncoded ctx alg fmt src len (asF1 . use))
+
+||| Scope an encrypted PKCS#8 private key with typed exception handling.
+export
+withEncryptedPrivateKeyE : {n, k : Nat} -> LibraryContext World
+                        -> (alg : KeyAlgorithm) -> EncodingFormat
+                        -> CArray World n Bits8 -> Bits64 -> SecretBuffer k
+                        -> (PrivateKey alg -> Elin World [OpenSSLError] a)
+                        -> Elin World [OpenSSLError] a
+withEncryptedPrivateKeyE ctx alg fmt src len pass use =
+  openssl (withEncryptedPrivateKey ctx alg fmt src len pass (asF1 . use))
+
+||| Scope a parsed certificate with typed exception handling.
+export
+withCertificateE : {n : Nat} -> LibraryContext World -> EncodingFormat
+                -> CArray World n Bits8 -> Bits64
+                -> (Certificate -> Elin World [OpenSSLError] a)
+                -> Elin World [OpenSSLError] a
+withCertificateE ctx fmt src len use =
+  openssl (withCertificate ctx fmt src len (asF1 . use))
+
+||| Scope a trust store with typed exception handling.
+export
+withTrustStoreE : LibraryContext World -> TrustSource
+               -> (TrustStore -> Elin World [OpenSSLError] a)
+               -> Elin World [OpenSSLError] a
+withTrustStoreE ctx source use =
+  openssl (withTrustStore ctx source (asF1 . use))
+
+||| Scope an intermediate certificate chain with typed exception handling.
+export
+withCertificateChainE : LibraryContext World
+                     -> (CertificateChain -> Elin World [OpenSSLError] a)
+                     -> Elin World [OpenSSLError] a
+withCertificateChainE ctx use =
+  openssl (withCertificateChain ctx (asF1 . use))

@@ -4,6 +4,8 @@
 #include <string.h>
 #include <openssl/err.h>
 #include <openssl/crypto.h>
+#include <openssl/x509v3.h>
+#include <openssl/pem.h>
 /* Known-answer tests and negative cases for the EVP shim. */
 static void phase2_ok(void *r) {
     assert(r && idris_openssl_result_status(r) == 0);
@@ -359,12 +361,244 @@ static void phase3_tests(void) {
     idris_openssl_context_free(ctx);
 }
 
+/* PKCS#8 round trips (including provider-specific PQ keys) and strict
+ * format, password, length, parameter-set, and capacity checks. */
+static void phase4_encoding(void *ctx) {
+    unsigned char data[16384], encrypted[16384], sig[8192], pass[] = {1,0,2,3};
+    for (int kind = 0; kind < 16; ++kind) {
+        void *key = phase2_value(idris_openssl_pkey_generate(ctx, kind));
+        void *pub = phase2_value(idris_openssl_pkey_public(key));
+        for (int format = 0; format < 2; ++format) {
+            uint64_t n = pkey_number(idris_openssl_private_export_clear(
+                key, format, data, sizeof data));
+            assert(n > 0 && n < sizeof data);
+            void *decoded = phase2_value(idris_openssl_private_import_clear(
+                ctx, kind, format, data, n));
+            void *dpub = phase2_value(idris_openssl_pkey_public(decoded));
+            unsigned char a[8192], b[8192];
+            uint64_t an = pkey_number(idris_openssl_pkey_export(pub, a, sizeof a));
+            uint64_t bn = pkey_number(idris_openssl_pkey_export(dpub, b, sizeof b));
+            assert(an == bn && memcmp(a, b, an) == 0);
+            idris_openssl_pkey_free(dpub);
+            idris_openssl_pkey_free(decoded);
+            data[n] = 'x';
+            phase2_fail(idris_openssl_private_import_clear(ctx, kind, format,
+                                                          data, n+1));
+            phase2_fail(idris_openssl_private_import_clear(ctx, (kind+1)%16,
+                                                          format, data, n));
+            OPENSSL_cleanse(data, sizeof data);
+            n = pkey_number(idris_openssl_pkey_export_format(pub, format,
+                                                           a, sizeof a));
+            dpub = phase2_value(idris_openssl_pkey_import_format(ctx, kind,
+                                                               format, a, n));
+            idris_openssl_pkey_free(dpub);
+            a[n] = 'x';
+            phase2_fail(idris_openssl_pkey_import_format(ctx, kind, format, a, n+1));
+        }
+        idris_openssl_pkey_free(pub);
+        idris_openssl_pkey_free(key);
+    }
+    void *key = phase2_value(idris_openssl_pkey_generate(ctx, 6));
+    void *pub = phase2_value(idris_openssl_pkey_public(key));
+    for (int format = 0; format < 2; ++format) {
+        uint64_t n = pkey_number(idris_openssl_private_export(key, format,
+            pass, sizeof pass, 100000, encrypted, sizeof encrypted));
+        void *decoded = phase2_value(idris_openssl_private_import(ctx, 6,
+            format, encrypted, n, pass, sizeof pass));
+        uint64_t sn = pkey_number(idris_openssl_pkey_sign(decoded, "abc", 3,
+                                                          sig, sizeof sig));
+        assert(pkey_number(idris_openssl_pkey_verify(pub, "abc", 3, sig, sn)));
+        idris_openssl_pkey_free(decoded);
+        pass[0] ^= 1;
+        phase2_fail(idris_openssl_private_import(ctx, 6, format, encrypted,
+                                                n, pass, sizeof pass));
+        pass[0] ^= 1;
+        encrypted[n] = 'x';
+        phase2_fail(idris_openssl_private_import(ctx, 6, format, encrypted,
+                                                n+1, pass, sizeof pass));
+        unsigned char small = 0xa5;
+        phase2_fail(idris_openssl_private_export(key, format, pass,
+                                                sizeof pass, 100000, &small, 1));
+        assert(small == 0xa5);
+        phase2_fail(idris_openssl_private_export(key, format, pass,
+                                                sizeof pass, 99999, &small, 1));
+        assert(small == 0xa5);
+    }
+    /* A secure destination must not leave shim-owned allocations live. */
+    void *init = idris_openssl_secure_init(131072, 32);
+    assert(idris_openssl_result_status(init) == 0 ||
+           idris_openssl_result_status(init) == 3);
+    idris_openssl_result_free(init);
+    void *secure = phase2_value(idris_openssl_secret_new(4096, 1));
+    size_t used = CRYPTO_secure_used();
+    uint64_t n = pkey_number(idris_openssl_private_export_clear(key, 1,
+                                                               secure, 4096));
+    void *decoded = phase2_value(idris_openssl_private_import_clear(
+        ctx, 6, 1, secure, n));
+    idris_openssl_pkey_free(decoded);
+    assert(CRYPTO_secure_used() == used);
+    idris_openssl_secret_free(secure, 4096);
+    idris_openssl_pkey_free(pub);
+    idris_openssl_pkey_free(key);
+    assert(CRYPTO_secure_used() == 0);
+    assert(CRYPTO_secure_malloc_done() == 1);
+}
+
+static void add_ext(X509 *x, X509 *issuer, int nid, const char *val) {
+    X509V3_CTX ctx;
+    X509V3_set_ctx(&ctx, issuer, x, NULL, NULL, 0);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &ctx, nid, val);
+    assert(ext && X509_add_ext(x, ext, -1));
+    X509_EXTENSION_free(ext);
+}
+
+/* Test-only certificate issuance. Production verification consumes
+ * externally issued certificates; it does not implement a CA. */
+static X509 *make_cert(OSSL_LIB_CTX *ctx, EVP_PKEY *key, X509 *issuer,
+                       EVP_PKEY *issuerkey, long serial, int ca,
+                       int expired, int san) {
+    X509 *x = X509_new_ex(ctx, NULL);
+    assert(x && X509_set_version(x, 2));
+    assert(ASN1_INTEGER_set(X509_get_serialNumber(x), serial));
+    assert(X509_gmtime_adj(X509_getm_notBefore(x), -7200));
+    assert(X509_gmtime_adj(X509_getm_notAfter(x), expired ? -3600 : 86400));
+    assert(X509_set_pubkey(x, key));
+    X509_NAME *name = X509_get_subject_name(x);
+    const unsigned char *cn = (const unsigned char *)(ca ?
+        (issuer ? "Intermediate" : "Root") : "example.test");
+    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, cn, -1, -1, 0));
+    assert(X509_set_issuer_name(x, issuer ? X509_get_subject_name(issuer) : name));
+    add_ext(x, issuer ? issuer : x, NID_basic_constraints,
+            ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+    add_ext(x, issuer ? issuer : x, NID_key_usage,
+            ca ? "critical,keyCertSign,cRLSign" : "critical,digitalSignature");
+    add_ext(x, issuer ? issuer : x, NID_subject_key_identifier, "hash");
+    add_ext(x, issuer ? issuer : x, NID_authority_key_identifier, "keyid:always");
+    if (!ca) {
+        add_ext(x, issuer, NID_ext_key_usage, "serverAuth");
+        if (san) add_ext(x, issuer, NID_subject_alt_name,
+                        "DNS:example.test,IP:127.0.0.1");
+    }
+    assert(X509_sign(x, issuerkey, NULL) > 0);
+    return x;
+}
+
+static void *import_cert(void *ctx, X509 *x) {
+    unsigned char *der = NULL;
+    int n = i2d_X509(x, &der);
+    assert(n > 0);
+    void *cert = phase2_value(idris_openssl_cert_import(ctx, 0, der, n));
+    OPENSSL_free(der);
+    return cert;
+}
+
+static void phase4_certificates(OSSL_LIB_CTX *ctx) {
+    EVP_PKEY *rk = EVP_PKEY_Q_keygen(ctx, NULL, "ED25519");
+    EVP_PKEY *ik = EVP_PKEY_Q_keygen(ctx, NULL, "ED25519");
+    EVP_PKEY *lk = EVP_PKEY_Q_keygen(ctx, NULL, "ED25519");
+    assert(rk && ik && lk);
+    X509 *root = make_cert(ctx, rk, NULL, rk, 1, 1, 0, 0);
+    X509 *inter = make_cert(ctx, ik, root, rk, 2, 1, 0, 0);
+    X509 *leaf = make_cert(ctx, lk, inter, ik, 3, 0, 0, 1);
+    X509 *expired = make_cert(ctx, lk, inter, ik, 4, 0, 1, 1);
+    X509 *cnonly = make_cert(ctx, lk, inter, ik, 5, 0, 0, 0);
+    void *r = import_cert(ctx, root), *i = import_cert(ctx, inter);
+    void *l = import_cert(ctx, leaf), *e = import_cert(ctx, expired);
+    void *cn = import_cert(ctx, cnonly);
+    void *store = phase2_value(idris_openssl_trust_new(ctx, 0));
+    void *chain = phase2_value(idris_openssl_chain_new(ctx));
+    assert(pkey_number(idris_openssl_cert_verify(store, chain, l, 1,
+                                                  "example.test")) != 0);
+    phase2_ok(idris_openssl_trust_add(store, r));
+    idris_openssl_cert_free(r); /* store has its own reference */
+    assert(pkey_number(idris_openssl_cert_verify(store, chain, l, 1,
+                                                  "example.test")) != 0);
+    phase2_ok(idris_openssl_chain_add(chain, i));
+    idris_openssl_cert_free(i); /* chain has its own reference */
+    assert(pkey_number(idris_openssl_cert_verify(store, chain, l, 1,
+                                                  "example.test")) == 0);
+    assert(pkey_number(idris_openssl_cert_verify(store, chain, l, 2,
+                                                  "127.0.0.1")) == 0);
+    assert(pkey_number(idris_openssl_cert_verify(store, chain, l, 0, "")) == 0);
+    assert((uint32_t)pkey_number(idris_openssl_cert_verify(store, chain, l, 1,
+                      "wrong.test")) == X509_V_ERR_HOSTNAME_MISMATCH);
+    assert((uint32_t)pkey_number(idris_openssl_cert_verify(store, chain, l, 2,
+                      "127.0.0.2")) == X509_V_ERR_IP_ADDRESS_MISMATCH);
+    assert((uint32_t)pkey_number(idris_openssl_cert_verify(store, chain, l, 3,
+                      "")) == X509_V_ERR_INVALID_PURPOSE);
+    assert((uint32_t)pkey_number(idris_openssl_cert_verify(store, chain, e, 1,
+                      "example.test")) == X509_V_ERR_CERT_HAS_EXPIRED);
+    assert((uint32_t)pkey_number(idris_openssl_cert_verify(store, chain, cn, 1,
+                      "example.test")) == X509_V_ERR_HOSTNAME_MISMATCH);
+    phase2_fail(idris_openssl_cert_verify(store, chain, l, 1, "*.test"));
+    phase2_fail(idris_openssl_cert_verify(store, chain, l, 2, "bad-ip"));
+    unsigned char pem[4096], der[4096], fp[32], exp[32], field[512];
+    uint64_t n = pkey_number(idris_openssl_cert_export(l, 1, pem, sizeof pem));
+    void *copy = phase2_value(idris_openssl_cert_import(ctx, 1, pem, n));
+    pem[n] = 'x';
+    phase2_fail(idris_openssl_cert_import(ctx, 1, pem, n+1));
+    memcpy(pem+n, pem, n);
+    phase2_fail(idris_openssl_cert_import(ctx, 1, pem, n*2));
+    n = pkey_number(idris_openssl_cert_export(copy, 0, der, sizeof der));
+    der[n] = 0;
+    phase2_fail(idris_openssl_cert_import(ctx, 0, der, n+1));
+    phase2_ok(idris_openssl_cert_fingerprint(l, fp));
+    unsigned int fn = 0;
+    assert(X509_digest(leaf, EVP_sha256(), exp, &fn) && fn == 32);
+    assert(memcmp(fp, exp, 32) == 0);
+    n = pkey_number(idris_openssl_cert_field(l, 0, field, sizeof field));
+    assert(n == strlen("CN=example.test") && !memcmp(field, "CN=example.test", n));
+    for (int f = 1; f <= 4; ++f)
+        assert(pkey_number(idris_openssl_cert_field(l, f, field, sizeof field)));
+    n = pkey_number(idris_openssl_cert_public(l, 0, der, sizeof der));
+    void *pub = phase2_value(idris_openssl_pkey_import(ctx, 6, der, n));
+    idris_openssl_pkey_free(pub);
+    PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(lk);
+    assert(p8);
+    unsigned char *keyder = NULL;
+    int kn = i2d_PKCS8_PRIV_KEY_INFO(p8, &keyder);
+    assert(kn > 0);
+    void *priv = phase2_value(idris_openssl_private_import_clear(ctx, 6, 0,
+                                                               keyder, kn));
+    assert(pkey_number(idris_openssl_cert_matches(l, priv)) == 1);
+    void *wrong = phase2_value(idris_openssl_pkey_generate(ctx, 6));
+    assert(pkey_number(idris_openssl_cert_matches(l, wrong)) == 0);
+    idris_openssl_pkey_free(wrong);
+    idris_openssl_pkey_free(priv);
+    OPENSSL_clear_free(keyder, kn);
+    PKCS8_PRIV_KEY_INFO_free(p8);
+    OSSL_LIB_CTX *other = OSSL_LIB_CTX_new();
+    assert(other);
+    void *foreign = import_cert(other, root);
+    phase2_fail(idris_openssl_chain_add(chain, foreign));
+    phase2_fail(idris_openssl_trust_add(store, foreign));
+    idris_openssl_cert_free(foreign);
+    OSSL_LIB_CTX_free(other);
+    idris_openssl_cert_free(copy);
+    idris_openssl_cert_free(cn);
+    idris_openssl_cert_free(e);
+    idris_openssl_cert_free(l);
+    idris_openssl_chain_free(chain);
+    idris_openssl_trust_free(store);
+    X509_free(cnonly); X509_free(expired); X509_free(leaf);
+    X509_free(inter); X509_free(root);
+    EVP_PKEY_free(lk); EVP_PKEY_free(ik); EVP_PKEY_free(rk);
+}
+
+static void phase4_tests(void) {
+    void *ctx = phase2_value(idris_openssl_context_new());
+    phase4_encoding(ctx);
+    phase4_certificates(ctx);
+    idris_openssl_context_free(ctx);
+}
+
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 5);
+    assert(idris_openssl_abi() == 6);
     phase2_tests();
     phase3_tests();
+    phase4_tests();
     assert(idris_openssl_version());
     assert(idris_openssl_random(a, sizeof a, 0) == 0);
     assert(idris_openssl_random(b, sizeof b, 1) == 0);

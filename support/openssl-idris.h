@@ -64,4 +64,29 @@ void *idris_openssl_pkey_verify(void *, const void *, uint64_t, const void *,
 void *idris_openssl_pkey_derive(void *, void *, void *, uint64_t);
 void *idris_openssl_pkey_kem(void *, int, void *, uint64_t, void *);
 void *idris_openssl_pkey_oaep(void *, int, void *, uint64_t, void *, uint64_t);
+/* Phase 4 encoding and X.509. */
+void *idris_openssl_pkey_import_format(void *, int, int, const void *, uint64_t);
+void *idris_openssl_pkey_export_format(void *, int, void *, uint64_t);
+void *idris_openssl_private_import(void *, int, int, const void *, uint64_t,
+                                  const void *, uint64_t);
+void *idris_openssl_private_export(void *, int, const void *, uint64_t,
+                                  uint32_t, void *, uint64_t);
+void *idris_openssl_cert_import(void *, int, const void *, uint64_t);
+void idris_openssl_cert_free(void *);
+void *idris_openssl_cert_export(void *, int, void *, uint64_t);
+void *idris_openssl_cert_public(void *, int, void *, uint64_t);
+void *idris_openssl_cert_field(void *, int, void *, uint64_t);
+void *idris_openssl_cert_fingerprint(void *, void *);
+void *idris_openssl_cert_matches(void *, void *);
+void *idris_openssl_trust_new(void *, int);
+void idris_openssl_trust_free(void *);
+void *idris_openssl_trust_add(void *, void *);
+void *idris_openssl_chain_new(void *);
+void idris_openssl_chain_free(void *);
+void *idris_openssl_chain_add(void *, void *);
+void *idris_openssl_cert_verify(void *, void *, void *, int, const char *);
+const char *idris_openssl_verify_reason(uint32_t);
+void *idris_openssl_private_import_clear(void *, int, int, const void *, uint64_t);
+void *idris_openssl_private_export_clear(void *, int, void *, uint64_t);
+void *idris_openssl_trust_file(void *, const char *);
 #endif
