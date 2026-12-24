@@ -1,3 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "openssl-idris.h"
 #include <assert.h>
 #include <stdio.h>
@@ -723,6 +730,95 @@ static void tls_test_shutdown(void *client, void *server) {
     phase2_fail(idris_openssl_tls_write(client, "x", 1));
 }
 
+/* Wait on a real completion descriptor, with a finite test deadline. */
+static void socket_wait(int fd) {
+    struct pollfd p = {fd, POLLIN, 0};
+    assert(poll(&p, 1, 5000) == 1);
+    assert(p.revents & POLLIN);
+}
+
+static int socket_req(void *s, int kind, const void *data, size_t n) {
+    return (int)pkey_number(idris_openssl_socket_submit(s, kind, data, n));
+}
+
+static void socket_pair(void *cx, void *sx, void **c, void **s) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    int cap = 4096;
+    assert(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &cap, sizeof cap) == 0);
+    assert(setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &cap, sizeof cap) == 0);
+    *c = phase2_value(idris_openssl_socket_new(cx, 1, "example.test", fds[0]));
+    *s = phase2_value(idris_openssl_socket_new(sx, 0, "", fds[1]));
+    close(fds[0]);
+    close(fds[1]);
+    int a = socket_req(*c, 0, NULL, 0), b = socket_req(*s, 0, NULL, 0);
+    socket_wait(a); socket_wait(b);
+    phase2_ok(idris_openssl_socket_take(*c, 0, NULL, 0));
+    phase2_ok(idris_openssl_socket_take(*s, 0, NULL, 0));
+}
+
+static void socket_tests(void *cx, void *sx) {
+    void *c, *s;
+    socket_pair(cx, sx, &c, &s);
+    unsigned char info[32];
+    assert(pkey_number(idris_openssl_socket_info(c, 2, info, sizeof info)) == 2);
+    assert(!memcmp(info, "h2", 2));
+    unsigned char cm[16384], sm[16384], co[16384], so[16384];
+    memset(cm, 0x42, sizeof cm);
+    memset(sm, 0x71, sizeof sm);
+    /* Submit reads first on both sides. Both writes must still progress. */
+    for (int i = 0; i < 40; ++i) {
+        int cr = socket_req(c, 1, NULL, sizeof co);
+        int sr = socket_req(s, 1, NULL, sizeof so);
+        phase2_fail(idris_openssl_socket_submit(c, 1, NULL, sizeof co));
+        int cw = socket_req(c, 2, cm, sizeof cm);
+        int sw = socket_req(s, 2, sm, sizeof sm);
+        socket_wait(cw); socket_wait(sw);
+        assert(pkey_number(idris_openssl_socket_take(c, 2, NULL, 0)) == sizeof cm);
+        assert(pkey_number(idris_openssl_socket_take(s, 2, NULL, 0)) == sizeof sm);
+        socket_wait(cr); socket_wait(sr);
+        assert(pkey_number(idris_openssl_socket_take(c, 1, co, sizeof co)) == sizeof co);
+        assert(pkey_number(idris_openssl_socket_take(s, 1, so, sizeof so)) == sizeof so);
+        assert(!memcmp(cm, so, sizeof cm) && !memcmp(sm, co, sizeof sm));
+    }
+    int cs = socket_req(c, 3, NULL, 0), ss = socket_req(s, 3, NULL, 0);
+    socket_wait(cs); socket_wait(ss);
+    phase2_ok(idris_openssl_socket_take(c, 3, NULL, 0));
+    phase2_ok(idris_openssl_socket_take(s, 3, NULL, 0));
+    idris_openssl_socket_free(c); idris_openssl_socket_free(s);
+
+    /* An aborted read wakes with failure and never writes output. The
+     * other endpoint must reject truncation without a close alert. */
+    socket_pair(cx, sx, &c, &s);
+    int cr = socket_req(c, 1, NULL, sizeof co);
+    int sr = socket_req(s, 1, NULL, sizeof so);
+    memset(co, 0xa5, sizeof co);
+    memset(so, 0xa5, sizeof so);
+    idris_openssl_socket_abort(c);
+    socket_wait(cr); socket_wait(sr);
+    phase2_fail(idris_openssl_socket_take(c, 1, co, sizeof co));
+    phase2_fail(idris_openssl_socket_take(s, 1, so, sizeof so));
+    for (size_t i = 0; i < sizeof co; ++i) assert(co[i] == 0xa5 && so[i] == 0xa5);
+    idris_openssl_socket_free(c); idris_openssl_socket_free(s);
+
+    /* Verify that the worker captures the original TLS error stack on
+     * the worker thread, not the caller's error queue. */
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    c = phase2_value(idris_openssl_socket_new(cx, 1, "wrong.test", fds[0]));
+    s = phase2_value(idris_openssl_socket_new(sx, 0, "", fds[1]));
+    close(fds[0]); close(fds[1]);
+    int ch = socket_req(c, 0, NULL, 0);
+    int sh = socket_req(s, 0, NULL, 0);
+    socket_wait(ch); socket_wait(sh);
+    void *err = idris_openssl_socket_take(c, 0, NULL, 0);
+    assert(idris_openssl_result_status(err) > 3);
+    assert(idris_openssl_result_count(err) > 0);
+    idris_openssl_result_free(err);
+    phase2_fail(idris_openssl_socket_take(s, 0, NULL, 0));
+    idris_openssl_socket_free(c); idris_openssl_socket_free(s);
+}
+
 static void phase5_tests(void) {
     OSSL_LIB_CTX *lib = phase2_value(idris_openssl_context_new());
     EVP_PKEY *rk = EVP_PKEY_Q_keygen(lib, NULL, "ED25519");
@@ -763,6 +859,7 @@ static void phase5_tests(void) {
     phase2_fail(idris_openssl_tls_alpn(cx, invalid, sizeof invalid));
     phase2_ok(idris_openssl_tls_alpn(cx, protocols, sizeof protocols));
     phase2_ok(idris_openssl_tls_alpn(sx, protocols, sizeof protocols));
+    socket_tests(cx, sx);
     /* SSL_CTX retains independent references after all input handles close. */
     idris_openssl_cert_free(ic);
     void *c = phase2_value(idris_openssl_tls_connection_new(cx, 1, "example.test"));
@@ -879,7 +976,7 @@ static void phase5_tests(void) {
 int main(void) {
     unsigned char a[32], b[32], zero[32] = {0};
     assert(idris_openssl_init() == 0);
-    assert(idris_openssl_abi() == 7);
+    assert(idris_openssl_abi() == 8);
     phase2_tests();
     phase3_tests();
     phase4_tests();

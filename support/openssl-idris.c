@@ -1,3 +1,7 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include "openssl-idris.h"
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -18,6 +22,13 @@
 #include <openssl/core_names.h>
 #include <openssl/params.h>
 #include <limits.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
 #error OpenSSL 3.5 or later is required
@@ -37,7 +48,7 @@ uint64_t idris_openssl_init(void) {
     ERR_clear_error();
     return 0;
 }
-uint32_t idris_openssl_abi(void) { return 7; }
+uint32_t idris_openssl_abi(void) { return 8; }
 const char *idris_openssl_version(void) {
     return OpenSSL_version(OPENSSL_VERSION);
 }
@@ -1628,7 +1639,8 @@ typedef struct {
     OSSL_LIB_CTX *lib;
     SSL_CTX *ssl;
     int role;                    /* 0 client, 1 server, 2 mutual TLS server */
-    int frozen, trust_set, identity_set, broken;
+    atomic_int frozen;
+    int trust_set, identity_set, broken;
     unsigned char *alpn;
     unsigned int alpn_len;
 } tls_context;
@@ -1679,6 +1691,7 @@ void *idris_openssl_tls_context_new(void *lib, int role, int versions) {
     }
     tls_context *h = OPENSSL_zalloc(sizeof *h);
     if (!h) goto fail;
+    atomic_init(&h->frozen, 0);
     h->lib = lib;
     h->role = role;
     h->ssl = SSL_CTX_new_ex(lib, NULL, role == 0 ? TLS_client_method()
@@ -2106,4 +2119,421 @@ void *idris_openssl_tls_feed_at(void *p, const void *data, uint64_t cap,
     }
     return idris_openssl_tls_feed(p, n ? (const unsigned char *)data + offset
                                        : data, n);
+}
+
+/* Socket driver. Only the worker performs protocol I/O. The two request
+ * slots have owned, scrubbed storage and independent completion pipes.
+ * The mutex protects the short submission, completion and driver steps,
+ * never the blocking poll. No caller buffer is retained across a call. */
+
+#define SOCKET_STATUS_ERRNO UINT64_MAX
+#define SOCKET_STATUS_CLOSED (UINT64_MAX - 1)
+#define SOCKET_HANDSHAKE 0
+#define SOCKET_READ 1
+#define SOCKET_WRITE 2
+#define SOCKET_SHUTDOWN 3
+
+typedef struct {
+    int state, kind, want; /* 0 idle, 1 pending, 2 complete */
+    size_t len;
+    unsigned char data[TLS_RECORD_CAP];
+    allocation_result *result;
+} socket_request;
+
+typedef struct {
+    tls_connection *tls;
+    int fd, wake[2], notice[2][2];
+    pthread_t thread;
+    pthread_mutex_t lock;
+    int stop, terminal, eof, terminal_errno;
+    socket_request rx, tx;
+    unsigned char out[TLS_RECORD_CAP];
+    size_t out_off, out_len;
+} tls_socket;
+
+static void socket_errno(allocation_result *r, int err) {
+    if (r) { r->status = SOCKET_STATUS_ERRNO; r->number = (uint64_t)err; }
+}
+
+static int socket_pipe(int p[2]) {
+    if (pipe(p) != 0) return -1;
+    for (int i = 0; i < 2; ++i)
+        if (fcntl(p[i], F_SETFD, FD_CLOEXEC) < 0 ||
+            fcntl(p[i], F_SETFL, O_NONBLOCK) < 0) return -1;
+    return 0;
+}
+
+static void socket_signal(int fd) {
+    unsigned char b = 1;
+    ssize_t n;
+    do { n = write(fd, &b, 1); } while (n < 0 && errno == EINTR);
+    /* A full pipe already signals readiness. Both ends remain owned. */
+}
+
+static void socket_clear_signal(int fd) {
+    unsigned char b[64];
+    while (read(fd, b, sizeof b) > 0) {}
+}
+
+static void socket_finish(tls_socket *s, socket_request *q,
+                          allocation_result *r) {
+    q->result = r;
+    q->state = 2;
+    q->want = 0;
+    if (q->kind != SOCKET_READ || !r || r->status)
+        OPENSSL_cleanse(q->data, sizeof q->data);
+    socket_signal(s->notice[q == &s->tx][1]);
+}
+
+static void socket_fail(tls_socket *s, int err) {
+    s->terminal = 1;
+    if (err) s->terminal_errno = err;
+    for (int i = 0; i < 2; ++i) {
+        socket_request *q = i ? &s->tx : &s->rx;
+        if (q->state == 1) {
+            allocation_result *r = new_result();
+            if (err) socket_errno(r, err);
+            else if (r) r->status = SOCKET_STATUS_CLOSED;
+            socket_finish(s, q, r);
+        }
+    }
+}
+
+/* Transfer ciphertext without changing the caller's descriptor flags.
+ * A partial send retains its suffix. Input is restricted to BIO capacity. */
+static int socket_pump(tls_socket *s, int *progress) {
+    if (s->out_off == s->out_len) {
+        s->out_off = s->out_len = 0;
+        int n = BIO_read(s->tls->transport, s->out, sizeof s->out);
+        if (n > 0) { s->out_len = (size_t)n; *progress = 1; }
+    }
+    if (s->out_off < s->out_len) {
+        int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+        flags |= MSG_NOSIGNAL;
+#endif
+        ssize_t n = send(s->fd, s->out + s->out_off,
+                         s->out_len - s->out_off, flags);
+        if (n > 0) { s->out_off += (size_t)n; *progress = 1; }
+        else if (n == 0) return EPIPE;
+        else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return errno;
+    }
+    size_t cap = BIO_ctrl_get_write_guarantee(s->tls->transport);
+    if (!s->eof && cap) {
+        unsigned char in[TLS_RECORD_CAP];
+        if (cap > sizeof in) cap = sizeof in;
+        ssize_t n = recv(s->fd, in, cap, MSG_DONTWAIT);
+        if (n > 0) {
+            if (BIO_write(s->tls->transport, in, (int)n) != n) return EIO;
+            *progress = 1;
+        } else if (n == 0) {
+            s->eof = 1;
+            if (BIO_shutdown_wr(s->tls->transport) != 1) return EIO;
+            *progress = 1;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return errno;
+    }
+    return 0;
+}
+
+static int socket_out_pending(const tls_socket *s) {
+    return s->out_off < s->out_len || BIO_ctrl_pending(s->tls->transport) > 0;
+}
+
+/* Handshake and shutdown exclusively own the SSL state machine. Complete
+ * shutdown only after the local close alert has left our output buffers. */
+static void socket_control(tls_socket *s, int *progress) {
+    socket_request *q = &s->rx;
+    if (q->kind == SOCKET_SHUTDOWN && s->tls->phase == TLS_CLOSED) {
+        if (!socket_out_pending(s)) {
+            socket_finish(s, q, new_result());
+            *progress = 1;
+        }
+        return;
+    }
+    size_t before = BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl));
+    allocation_result *r = q->kind == SOCKET_HANDSHAKE
+        ? idris_openssl_tls_handshake(s->tls)
+        : idris_openssl_tls_shutdown(s->tls);
+    if (!r || r->status) {
+        socket_finish(s, q, r);
+        socket_fail(s, 0);
+    } else if (r->number == TLS_WANT_READ || r->number == TLS_WANT_WRITE ||
+               r->number == TLS_CLOSE_SENT || r->number == TLS_PEER_CLOSED ||
+               (q->kind == SOCKET_SHUTDOWN && socket_out_pending(s))) {
+        if (BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl)) < before) *progress = 1;
+        idris_openssl_result_free(r);
+    } else {
+        socket_finish(s, q, r);
+        *progress = 1;
+    }
+}
+
+/* Independent owned read/write buffers. A read waiting for input does
+ * not prevent application writes. A write waiting for output must be
+ * retried before any other SSL I/O. A read waiting for output is also
+ * prioritized. No SSL call is made concurrently with another SSL call. */
+static void socket_record(tls_socket *s, socket_request *q, int *progress) {
+    allocation_result *r = new_result();
+    if (!r) {
+        socket_finish(s, q, NULL);
+        socket_fail(s, 0);
+        return;
+    }
+    size_t before = BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl));
+    size_t n = 0;
+    int rc = q->kind == SOCKET_READ
+        ? SSL_read_ex(s->tls->ssl, q->data, q->len, &n)
+        : SSL_write_ex(s->tls->ssl, q->data, q->len, &n);
+    if (rc == 1 && n && n <= q->len &&
+        (q->kind == SOCKET_READ || n == q->len)) {
+        r->number = n;
+        socket_finish(s, q, r);
+        *progress = 1;
+        return;
+    }
+    int e = rc == 1 ? SSL_ERROR_SSL : SSL_get_error(s->tls->ssl, rc);
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+        q->want = e;
+        if (BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl)) < before) *progress = 1;
+        idris_openssl_result_free(r);
+        ERR_clear_error();
+        return;
+    }
+    if (e == SSL_ERROR_ZERO_RETURN && q->kind == SOCKET_READ) {
+        s->tls->phase = TLS_CLOSING;
+        socket_finish(s, q, r); /* zero is authenticated read EOF */
+        if (s->tx.state == 1) {
+            allocation_result *w = new_result();
+            if (w) w->status = SOCKET_STATUS_CLOSED;
+            socket_finish(s, &s->tx, w);
+        }
+        *progress = 1;
+    } else {
+        capture(r);
+        s->tls->phase = TLS_FAILED;
+        socket_finish(s, q, r);
+        socket_fail(s, 0);
+    }
+}
+
+static void *socket_worker(void *arg) {
+    tls_socket *s = arg;
+    for (;;) {
+        pthread_mutex_lock(&s->lock);
+        if (s->stop || s->terminal) {
+            socket_fail(s, 0);
+            pthread_mutex_unlock(&s->lock);
+            shutdown(s->fd, SHUT_RDWR);
+            OPENSSL_thread_stop_ex(s->tls->owner->lib);
+            return NULL;
+        }
+        int progress = 0;
+        int err = socket_pump(s, &progress);
+        if (err) socket_fail(s, err);
+        else if (s->rx.state == 1 && s->rx.kind != SOCKET_READ)
+            socket_control(s, &progress);
+        else if (s->tls->phase == TLS_OPEN) {
+            if (s->tx.state == 1 && s->tx.want == SSL_ERROR_WANT_WRITE)
+                socket_record(s, &s->tx, &progress);
+            else {
+                if (s->rx.state == 1) socket_record(s, &s->rx, &progress);
+                /* Leave enough space for a full TLS record before starting
+                 * a write, so socket backpressure does not lock out reads. */
+                if (!s->terminal && s->tls->phase == TLS_OPEN &&
+                    s->tx.state == 1 &&
+                    !(s->rx.state == 1 && s->rx.want == SSL_ERROR_WANT_WRITE) &&
+                    (s->tx.want || BIO_ctrl_get_write_guarantee(
+                         SSL_get_wbio(s->tls->ssl)) >= 32768))
+                    socket_record(s, &s->tx, &progress);
+            }
+        }
+        if (!s->terminal) {
+            err = socket_pump(s, &progress);
+            if (err) socket_fail(s, err);
+        }
+        short events = 0;
+        if (!s->eof && BIO_ctrl_get_write_guarantee(s->tls->transport))
+            events |= POLLIN;
+        if (socket_out_pending(s)) events |= POLLOUT;
+        int terminal = s->terminal;
+        pthread_mutex_unlock(&s->lock);
+        if (terminal || progress) continue;
+        struct pollfd fds[2] = {
+            {s->wake[0], POLLIN, 0},
+            {events ? s->fd : -1, events, 0}
+        };
+        int n;
+        do { n = poll(fds, 2, -1); } while (n < 0 && errno == EINTR);
+        if (n < 0 || (fds[1].revents & POLLNVAL)) {
+            int e = n < 0 ? errno : EBADF;
+            pthread_mutex_lock(&s->lock);
+            socket_fail(s, e);
+            pthread_mutex_unlock(&s->lock);
+        }
+        if (fds[0].revents & POLLIN) socket_clear_signal(s->wake[0]);
+    }
+}
+
+static void socket_dispose(tls_socket *s) {
+    if (!s) return;
+    if (s->fd >= 0) close(s->fd);
+    for (int i = 0; i < 2; ++i) {
+        if (s->wake[i] >= 0) close(s->wake[i]);
+        for (int j = 0; j < 2; ++j)
+            if (s->notice[i][j] >= 0) close(s->notice[i][j]);
+    }
+    idris_openssl_result_free(s->rx.result);
+    idris_openssl_result_free(s->tx.result);
+    idris_openssl_tls_connection_free(s->tls);
+    OPENSSL_clear_free(s, sizeof *s);
+}
+
+void *idris_openssl_socket_new(void *ctx, int kind, const char *name, int fd) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    int type = 0;
+    socklen_t len = sizeof type;
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) ||
+        getpeername(fd, (struct sockaddr *)&peer, &pl)) {
+        socket_errno(r, errno); return r;
+    }
+    if (type != SOCK_STREAM) { r->status = 1; return r; }
+    tls_socket *s = OPENSSL_zalloc(sizeof *s);
+    if (!s) { capture(r); return r; }
+    s->fd = -1;
+    for (int i = 0; i < 2; ++i) {
+        s->wake[i] = -1;
+        for (int j = 0; j < 2; ++j) s->notice[i][j] = -1;
+    }
+    s->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (s->fd < 0 || socket_pipe(s->wake) ||
+        socket_pipe(s->notice[0]) || socket_pipe(s->notice[1])) {
+        socket_errno(r, errno); goto fail;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(s->fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) {
+        socket_errno(r, errno); goto fail;
+    }
+#endif
+    allocation_result *c = idris_openssl_tls_connection_new(ctx, kind, name);
+    if (!c || c->status) { idris_openssl_result_free(r); r = c; goto fail; }
+    s->tls = c->value;
+    idris_openssl_result_free(c);
+    int err = pthread_mutex_init(&s->lock, NULL);
+    if (err) { socket_errno(r, err); goto fail; }
+    err = pthread_create(&s->thread, NULL, socket_worker, s);
+    if (err) {
+        pthread_mutex_destroy(&s->lock);
+        socket_errno(r, err);
+        goto fail;
+    }
+    r->value = s;
+    return r;
+fail:
+    socket_dispose(s);
+    return r;
+}
+
+/* Submit one request, returning the descriptor for its completion.
+ * The caller must wait for and collect the result before another request
+ * in that direction. Read and write requests can coexist. */
+void *idris_openssl_socket_submit(void *p, int kind, const void *data,
+                                  uint64_t len) {
+    allocation_result *r = new_result();
+    if (!r) return NULL;
+    tls_socket *s = p;
+    if (!s || kind < 0 || kind > 3 ||
+        ((kind == SOCKET_READ || kind == SOCKET_WRITE) &&
+         (!len || len > TLS_RECORD_CAP)) ||
+        (kind == SOCKET_WRITE && !data) ||
+        ((kind == SOCKET_HANDSHAKE || kind == SOCKET_SHUTDOWN) && len)) { r->status = 1; return r; }
+    pthread_mutex_lock(&s->lock);
+    socket_request *q = kind == SOCKET_WRITE ? &s->tx : &s->rx;
+    if (s->terminal || s->stop) {
+        if (s->terminal_errno && !s->stop) socket_errno(r, s->terminal_errno);
+        else r->status = SOCKET_STATUS_CLOSED;
+    }
+    else if (q->state ||
+             (kind == SOCKET_WRITE && s->rx.state &&
+              s->rx.kind != SOCKET_READ) ||
+             (kind == SOCKET_HANDSHAKE && s->tls->phase != TLS_HANDSHAKE) ||
+             ((kind == SOCKET_READ || kind == SOCKET_WRITE) &&
+              s->tls->phase != TLS_OPEN) ||
+             (kind == SOCKET_SHUTDOWN &&
+              (s->tx.state || (s->tls->phase != TLS_OPEN &&
+                               s->tls->phase != TLS_CLOSING)))) r->status = 1;
+    else {
+        q->kind = kind;
+        q->len = (size_t)len;
+        q->want = 0;
+        if (kind == SOCKET_WRITE) memcpy(q->data, data, (size_t)len);
+        q->state = 1;
+        r->number = (uint64_t)s->notice[kind == SOCKET_WRITE][0];
+        socket_signal(s->wake[1]);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return r;
+}
+
+void *idris_openssl_socket_take(void *p, int kind, void *out, uint64_t cap) {
+    tls_socket *s = p;
+    allocation_result *r;
+    if (!s || kind < 0 || kind > 3) {
+        r = new_result(); if (r) r->status = 1; return r;
+    }
+    pthread_mutex_lock(&s->lock);
+    socket_request *q = kind == SOCKET_WRITE ? &s->tx : &s->rx;
+    if (q->state != 2 || q->kind != kind ||
+        (kind == SOCKET_READ && (!out || cap < q->len))) {
+        r = new_result(); if (r) r->status = 1;
+    } else {
+        r = q->result;
+        q->result = NULL;
+        if (kind == SOCKET_READ && r && !r->status && r->number)
+            memcpy(out, q->data, (size_t)r->number);
+        OPENSSL_cleanse(q->data, sizeof q->data);
+        q->state = 0;
+        socket_clear_signal(s->notice[kind == SOCKET_WRITE][0]);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return r;
+}
+
+void *idris_openssl_socket_info(void *p, int field, void *out, uint64_t cap) {
+    tls_socket *s = p;
+    if (!s) { allocation_result *r = new_result(); if (r) r->status = 1; return r; }
+    pthread_mutex_lock(&s->lock);
+    allocation_result *r;
+    if (s->terminal || s->stop) {
+        r = new_result();
+        if (r) r->status = SOCKET_STATUS_CLOSED;
+    } else r = idris_openssl_tls_info(s->tls, field, out, cap);
+    pthread_mutex_unlock(&s->lock);
+    return r;
+}
+
+void idris_openssl_socket_abort(void *p) {
+    tls_socket *s = p;
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        s->stop = 1;
+        socket_signal(s->wake[1]);
+        pthread_mutex_unlock(&s->lock);
+    }
+}
+
+void idris_openssl_socket_free(void *p) {
+    tls_socket *s = p;
+    if (s) {
+        idris_openssl_socket_abort(s);
+        pthread_join(s->thread, NULL);
+        shutdown(s->fd, SHUT_RDWR);
+        pthread_mutex_destroy(&s->lock);
+        socket_dispose(s);
+    }
 }

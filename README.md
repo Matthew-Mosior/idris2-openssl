@@ -11,7 +11,7 @@ Requirements:
 
 - Idris2 (Chez Scheme backend) and pack
 - OpenSSL 3.5 or later, including development headers
-- A C11 compiler, GNU make, and pkg-config
+- A C11 compiler, GNU make, pkg-config, and POSIX threads/sockets
 
 On macOS, OpenSSL can be installed using Homebrew:
 
@@ -67,6 +67,8 @@ Chez executable application directory.
 - Mandatory client-side peer verification, optional mutual TLS and ALPN.
 - Bounded, transport-independent TLS handshakes, encrypted data transfer
   and authenticated connection shutdown.
+- Asynchronous TLS over connected stream sockets with independent reader
+  and writer fibers, bounded buffers and cancellation-aware scopes.
 
 ## Architecture
 
@@ -247,7 +249,7 @@ handles are rejected by the safe API.
 | | `randomSecret`, `randomSecretIn`, `clearSecret`, `copySecret` |
 | | `secretEqual`, `copySecretToArray` |
 | `System.OpenSSL.Capabilities` | `initialize`, `version`, `abiVersion` |
-| `System.OpenSSL.Context` | `LibraryContext`, `withContext` |
+| `System.OpenSSL.Context` | `LibraryContext`, `withContext`, `withContextM` |
 | `System.OpenSSL.Provider` | `probeProvider`, `withProvider` |
 | `System.OpenSSL.Error` | `OpenSSLError`, `NativeErrorFrame`, `describe` |
 | `Crypto.OpenSSL.Digest` | `DigestAlgorithm`, `DigestContext` |
@@ -278,12 +280,16 @@ handles are rejected by the safe API.
 | | `ValidationPurpose`, `ValidationResult`, `verifyCertificate` |
 | | `verificationReason` |
 | `System.OpenSSL.TLS` | `TLSConfig`, `TLSContext`, `TLSConnection` |
-| | `withTLSContext`, `setTLSTrust`, `setTLSIdentity`, `setTLSALPN` |
+| | `withTLSContext`, `withTLSContextM`, `setTLSTrust`, `setTLSIdentity` |
+| | `setTLSALPN` |
 | | `withClientConnection`, `withServerConnection`, `PeerIdentity` |
 | | `handshakeTLS`, `readTLS`, `writeTLS`, `resumeTLSWrite` |
 | | `TLSProgress`, `tlsFeedCapacity`, `tlsInputEOF`, `shutdownTLS` |
 | | `feedCiphertext`, `drainCiphertext`, `tlsInfo` |
 | | `tlsPeerCertificate`, `tlsVerifyCode` |
+| `System.OpenSSL.TLS.Async` | `AsyncTLS`, `withAsyncClient`, `withAsyncServer` |
+| | `readAsyncTLS`, `writeAsyncTLS`, `duplexTLS`, `abortTLS` |
+| | `shutdownAsyncTLS`, `asyncTLSInfo` |
 | `System.OpenSSL.Scope` | `openssl`, `withContextE`, `withProviderE` |
 | | `withSecretE` |
 | | `withDigestE`, `withMACE` |
@@ -506,7 +512,7 @@ failures. Diagnostic text is not included in default error rendering:
 indiscriminately. Once copied into Idris2 strings it cannot be reliably
 scrubbed. The C snapshot is released after extraction.
 
-The native shim ABI is now 7. Legacy raw scalar-returning entry points
+The native shim ABI is now 8. Legacy raw scalar-returning entry points
 still report only the first error code, high-level operations use the
 new result-returning variants.
 
@@ -1022,8 +1028,9 @@ must be retried using `resumeTLSWrite`, with no new input. `readTLS`
 requires a scrubbable `CArrayS` destination and returns the occupied
 prefix length. On WANT, retry with the same capacity, the destination
 is unchanged on WANT or error. Only one TLS operation may be pending
-per connection a pending read cannot be interleaved with a write.
-This is not yet a full-duplex asynchronous scheduling abstraction.
+per connection in this low-level memory BIO API. A pending read cannot be
+interleaved with a write. The socket adapter below provides independent
+read and write requests while keeping OpenSSL operations serialized.
 
 Use `tlsInfo` for the negotiated version, cipher suite and ALPN protocol,
 and `tlsPeerCertificate` to export the established peer's leaf certificate
@@ -1035,25 +1042,142 @@ ciphertext before closing the transport. Leaving a resource scope
 frees the connection but does not perform a network shutdown. The
 corresponding Elin scopes provide cleanup on typed failures.
 
-The caller owns the transport, its timeouts and scheduling. TLS does
-not yet provide socket, HTTP client/server, system keychain or async
-runtime adapters. Revocation checking, certificate transparency and
+The caller owns the memory BIO transport, its timeouts and scheduling.
+HTTP client/server and system keychain adapters are not provided.
+Revocation checking, certificate transparency and
 AIA fetching are not implemented. Native staging memory is scrubbed,
 but is not allocated in the OpenSSL secure heap, OpenSSL's internal
 buffers and other application copies are outside the scrubbing guarantee.
 
+### Asynchronous socket transport
+
+`System.OpenSSL.TLS.Async` integrates connected POSIX stream sockets
+with `idris2-async` through the `PollH` interface in `async-posix`.
+Use the existing `socketnb`, `connectnb` and `acceptnb` operations from
+`IO.Async.Socket` to obtain sockets. The TLS adapter deliberately does
+not implement DNS resolution, connecting or listening itself.
+
+```mermaid
+flowchart LR
+    R[Reader fiber] --> RX[Read request]
+    W[Writer fiber] --> TX[Write request]
+    RX <--> D[Native TLS driver]
+    TX <--> D
+    D <--> B[Bounded BIO pair]
+    B <--> S[Connected socket]
+    D --> N[Completion pipes]
+    N --> E[Async PollH event loop]
+    E --> R
+    E --> W
+```
+
+The adapter owns one native POSIX worker per connection. It uses
+nonblocking socket operations, a blocking readiness poll on its own
+worker (not the Idris2 scheduler), and separate completion descriptors
+for read and write requests. Only the driver performs TLS protocol I/O.
+There is no busy-wait timer loop. A short mutex protects the submission
+and completion state, including metadata queries. TLS cryptographic steps
+may briefly delay a caller acquiring that mutex.
+
+The adapter duplicates the connected descriptor and exclusively uses the
+socket for TLS until scope exit. The original descriptor remains owned
+by the caller and must be closed by the caller. Do not read, write or
+change the socket through the original descriptor during this scope.
+The adapter does not change its blocking flag. On platforms with
+SO_NOSIGPIPE it enables that socket option to suppress process-wide
+SIGPIPE. On scope exit the connection is shut down at the transport
+level and its duplicate and notification descriptors are closed.
+
+Use `withContextM` and `withTLSContextM` to acquire parent contexts
+in an `Async` computation. Configure identity, trust and ALPN before
+starting any child connection. These scopes also work with other
+compatible `MCancel` and `ELift1` implementations. Their children must
+finish before their parent scope returns.
+
+`withAsyncClient` and `withAsyncServer` complete a verified handshake
+according to the existing TLS policy before invoking their callback.
+They require typed OpenSSL and POSIX errors in the Async error list.
+
+```idris
+import Crypto.OpenSSL
+import Data.C.Array
+import IO.Async.Socket
+
+exchange : PollH e => Has OpenSSLError es => Has Errno es
+        => TLSContext TLSClient -> Socket d -> PeerIdentity
+        -> CArrayS World 16 Bits8 -> CArrayS World 32 Bits8
+        -> Async e es (Bits64, Bits64)
+exchange ctx sock peer src dst =
+  withAsyncClient ctx sock peer $ \tls => do
+    counts <- duplexTLS (readAsyncTLS tls dst 32)
+                        (writeAsyncTLS tls src 16)
+    shutdownAsyncTLS tls
+    pure counts
+```
+
+The example assumes the socket is already connected, its context has
+trust configured, and the peer cooperates with the shutdown exchange.
+A read may return fewer bytes than requested, so real application
+protocols must process the occupied prefix and loop as needed.
+
+#### Scheduling and resource ownership
+
+- One pending read and one pending write may coexist. A second operation
+  in the same direction is rejected rather than queued.
+- Requests use separate owned, scrubbed native buffers of 16 KiB.
+  Writes copy their input at submission and retain identical retry data.
+  Reads copy successful plaintext only at collection, into a CArrayS.
+  The caller must keep its buffers live until the operation returns and
+  must not access them concurrently.
+- A read waiting for incoming data does not prevent a write. A write
+  waiting for output is retried before other SSL I/O, as required by
+  OpenSSL. Before beginning a new write the driver reserves space for its
+  record in the bounded outgoing BIO. Ciphertext send suffixes survive
+  partial writes and socket backpressure.
+- Write completion means OpenSSL accepted the plaintext, not that the
+  peer received it. A successful read of zero bytes is an authenticated
+  close alert. Raw socket EOF without one is an error.
+- `duplexTLS` joins both child fibers, and cancels and joins outstanding
+  children on failure or cancellation. Use structured fibers, never
+  detach work referencing a socket or its parent contexts.
+- On canceling an in-flight socket request the entire connection is
+  aborted, since write delivery cannot be determined safely. Both pending
+  operations wake. Scope cleanup stops and joins the worker before
+  releasing SSL and descriptors. The socket scope atomically stops admitting
+  new operations and waits for outstanding I/O leases to release before
+  closing their descriptors. Parent contexts still require structured
+  child scopes and must remain live until those scopes terminate.
+- `shutdownAsyncTLS` requires the application reader and writer to have
+  finished, then completes the two-way close alert exchange and flushes
+  pending output. Scope exit alone aborts transport rather than promising
+  an authenticated shutdown. The caller supplies appropriate deadlines.
+- `asyncTLSInfo` returns negotiated version, cipher or ALPN. Socket
+  errors report `SocketFailure errno`, while event-loop errors retain the
+  existing POSIX `Errno` type and TLS errors retain their native stack.
+
+The low-level memory BIO API remains unchanged. This first socket
+implementation uses a worker and three pipes per connection, rather than
+a single poller driving all SSL objects on the Idris2 runtime. This costs
+an operating system thread and seven additional descriptors per live
+connection. It is not a high-connection-count, zero-copy transport.
+A future event-loop-owned driver can use the same high-level API.
+Use cancellation-aware deadlines and structured scopes for all I/O.
+
 ### Limitations
 
-Managed resources are currently intended for sequential computations
-executed on the same native thread. Concurrent resource borrowing and
-release are not supported.
+Ordinary managed resources are intended for sequential computations.
+Concurrent resource borrowing and release are not supported. The
+asynchronous socket adapter explicitly supports concurrent read and write
+requests, while its scoped lifetimes must still be respected.
 
 Scoped resource management guarantees cleanup when computations return
 normally, including typed failures and Elin typed exceptions. `Elin`
 does not catch arbitrary Chez runtime exceptions. The generic secret
 scope delegates cooperative cancellation to `MCancel`, its integration
-with asynchronous runtimes is not yet validated. Context and provider
-scopes do not currently support asynchronous cancellation.
+with asynchronous runtimes is not yet validated for arbitrary secrets.
+The new library and TLS context scopes support cancellation through
+MCancel, but ordinary provider and low-level TLS connection scopes
+remain synchronous.
 
 The raw FFI and internal pointer-borrowing operations can bypass the
 resource management guarantees provided by the high-level API.

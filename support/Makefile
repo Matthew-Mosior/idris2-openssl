@@ -37,7 +37,7 @@ OPENSSL_CFLAGS = $(shell $(OPENSSL_PKG_CONFIG) --cflags openssl)
 OPENSSL_LIBS = $(shell $(OPENSSL_PKG_CONFIG) --libs openssl)
 
 CPPFLAGS += $(OPENSSL_CFLAGS)
-LDLIBS += $(OPENSSL_LIBS)
+LDLIBS += $(OPENSSL_LIBS) -pthread
 
 LIB = $(TARGET).$(EXT)
 

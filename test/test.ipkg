@@ -5,6 +5,9 @@ depends    = base
            , openssl
            , cptr
            , ref1
+           , async
+           , async-posix
+           , posix
 main       = Main
 executable = openssl-test
 postbuild = "make -C ../support test-install"

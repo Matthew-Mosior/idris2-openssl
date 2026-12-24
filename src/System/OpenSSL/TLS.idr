@@ -1,5 +1,7 @@
 module System.OpenSSL.TLS
 
+import Control.Monad.MCancel
+import Data.Linear.ELift1
 import Crypto.OpenSSL.Encoding
 import Crypto.OpenSSL.PKey
 import Crypto.OpenSSL.X509
@@ -87,11 +89,13 @@ releaseConnection p t =
   let () # t := ffi (prim__tlsConnectionFree p) t in Right () # t
 
 ||| Borrow a TLS context pointer while the owning library context is live.
+||| Never retain, free or share the pointer outside the resource scope.
 |||
-withTLSContextPtr : TLSContext role
+export
+unsafeWithTLSContextPtr : TLSContext role
                  -> (AnyPtr -> F1 World (Either OpenSSLError a))
                  -> F1 World (Either OpenSSLError a)
-withTLSContextPtr (MkTLSContext ctx r) use =
+unsafeWithTLSContextPtr (MkTLSContext ctx r) use =
   unsafeWithContextPtr ctx $ \_ => withLive r use
 
 ||| Borrow a TLS connection pointer while its parent contexts are live.
@@ -100,7 +104,7 @@ withTLSConnectionPtr : TLSConnection role
                     -> (AnyPtr -> F1 World (Either OpenSSLError a))
                     -> F1 World (Either OpenSSLError a)
 withTLSConnectionPtr (MkTLSConnection ctx r) use =
-  withTLSContextPtr ctx $ \_ => withLive r use
+  unsafeWithTLSContextPtr ctx $ \_ => withLive r use
 
 ||| Allocate a context with strict verification, modern protocol versions,
 ||| no early data, compression, renegotiation or session resumption.
@@ -114,6 +118,24 @@ withTLSContext ctx config use = unsafeWithContextPtr ctx $ \p =>
   withResource (prim__tlsContextNew p r v) releaseContext
     (\res => use (MkTLSContext ctx res))
 
+||| Scope a TLS context in a cancellation-aware computation.
+||| The enclosing library context and all child scopes must remain live.
+|||
+export
+withTLSContextM : MCancel f => ELift1 World f => Has OpenSSLError es
+               => LibraryContext World -> TLSConfig role
+               -> (TLSContext role -> f es a)
+               -> f es a
+withTLSContextM ctx config use =
+  bracket
+    (eliftEither (unsafeWithContextPtr ctx $ \p =>
+       let (r, v) = configFlags config in
+         \t => let res # t := acquireResource
+                                 (prim__tlsContextNew p r v) t
+                 in map (MkTLSContext ctx) res # t))
+    use (\(MkTLSContext _ r) => lift1 (\t =>
+      let _ # t := releaseResource r releaseContext t in () # t))
+
 ||| Attach a trust store from the same library context. This freezes
 ||| the store permanently and retains it independently of its scope.
 ||| Required for clients and mutual-TLS servers.
@@ -121,7 +143,7 @@ withTLSContext ctx config use = unsafeWithContextPtr ctx $ \p =>
 export
 setTLSTrust : TLSContext role -> TrustStore
            -> F1 World (Either OpenSSLError ())
-setTLSTrust ctx store = withTLSContextPtr ctx $ \p =>
+setTLSTrust ctx store = unsafeWithTLSContextPtr ctx $ \p =>
   unsafeWithTrustStorePtr store $ \q => statusResult (prim__tlsTrust p q)
 
 ||| Configure the local certificate, matching private key and chain.
@@ -132,7 +154,7 @@ setTLSTrust ctx store = withTLSContextPtr ctx $ \p =>
 export
 setTLSIdentity : TLSContext role -> Certificate -> PrivateKey alg
               -> CertificateChain -> F1 World (Either OpenSSLError ())
-setTLSIdentity ctx cert key chain = withTLSContextPtr ctx $ \p =>
+setTLSIdentity ctx cert key chain = unsafeWithTLSContextPtr ctx $ \p =>
   unsafeWithCertificatePtr cert $ \q =>
     unsafeWithPrivateKeyPtr key $ \k =>
       unsafeWithCertificateChainPtr chain $ \ch =>
@@ -147,7 +169,7 @@ setTLSALPN : {n : Nat} -> TLSContext role -> CArray World n Bits8
           -> Bits64 -> F1 World (Either OpenSSLError ())
 setTLSALPN ctx protocols len t =
   if len == 0 || n > 4294967295 || len > cast n then Left InvalidArgument # t
-  else withTLSContextPtr ctx (\p => statusResult
+  else unsafeWithTLSContextPtr ctx (\p => statusResult
     (prim__tlsALPN p (unsafeUnwrap protocols) len)) t
 
 ||| Scope a client connection. Trust and a nonempty DNS/IP identity
@@ -161,7 +183,7 @@ withClientConnection : TLSContext TLSClient -> PeerIdentity
 withClientConnection ctx identity use t =
   let (kind, name) = identityArgs identity in
   if any (== '\0') (unpack name) then Left InvalidArgument # t
-  else withTLSContextPtr ctx (\p =>
+  else unsafeWithTLSContextPtr ctx (\p =>
     withResource (prim__tlsConnectionNew p kind name) releaseConnection
       (\r => use (MkTLSConnection ctx r))) t
 
@@ -172,7 +194,7 @@ withServerConnection : TLSContext TLSServer
                     -> (TLSConnection TLSServer ->
                         F1 World (Either OpenSSLError a))
                     -> F1 World (Either OpenSSLError a)
-withServerConnection ctx use = withTLSContextPtr ctx $ \p =>
+withServerConnection ctx use = unsafeWithTLSContextPtr ctx $ \p =>
   withResource (prim__tlsConnectionNew p 0 "") releaseConnection
     (\r => use (MkTLSConnection ctx r))
 

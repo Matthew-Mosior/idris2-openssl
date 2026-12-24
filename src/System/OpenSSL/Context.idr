@@ -1,6 +1,8 @@
 module System.OpenSSL.Context
 
 import public Data.Linear.Ref1
+import Control.Monad.MCancel
+import Data.Linear.ELift1
 import System.OpenSSL.Internal.Resource
 import System.FFI
 import System.OpenSSL.Error
@@ -38,3 +40,15 @@ withContext : (LibraryContext World -> F1 World (Either OpenSSLError a))
            -> F1 World (Either OpenSSLError a)
 withContext f =
   withResource prim__contextNew releaseContext (\r => f (MkContext r))
+
+||| Scope an isolated library context in a cancellation-aware computation.
+||| Child resources and fibers must finish before the callback returns.
+|||
+export
+withContextM : MCancel f => ELift1 World f => Has OpenSSLError es
+            => (LibraryContext World -> f es a)
+            -> f es a
+withContextM use =
+  bracket (map MkContext (eliftEither (acquireResource prim__contextNew)))
+    use (\(MkContext r) => lift1 (\t =>
+      let _ # t := releaseResource r releaseContext t in () # t))

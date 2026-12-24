@@ -584,3 +584,39 @@ prim__tlsPeerCert : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
 export
 %foreign "C:idris_openssl_tls_verify_code, openssl-idris"
 prim__tlsVerifyCode : AnyPtr -> PrimIO AnyPtr
+
+||| Allocate a connected stream socket driver and its TLS connection.
+|||
+export
+%foreign "C:idris_openssl_socket_new, openssl-idris"
+prim__socketNew : AnyPtr -> Int -> String -> Int -> PrimIO AnyPtr
+
+||| Submit one owned request and return its completion descriptor.
+|||
+export
+%foreign "C:idris_openssl_socket_submit, openssl-idris"
+prim__socketSubmit : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Consume a completed request and copy plaintext only on success.
+|||
+export
+%foreign "C:idris_openssl_socket_take, openssl-idris"
+prim__socketTake : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Read negotiated TLS information under the driver lock.
+|||
+export
+%foreign "C:idris_openssl_socket_info, openssl-idris"
+prim__socketInfo : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
+
+||| Request termination of the socket driver.
+|||
+export
+%foreign "C:idris_openssl_socket_abort, openssl-idris"
+prim__socketAbort : AnyPtr -> PrimIO ()
+
+||| Stop and join the driver before releasing all owned resources.
+|||
+export
+%foreign "C:idris_openssl_socket_free, openssl-idris"
+prim__socketFree : AnyPtr -> PrimIO ()

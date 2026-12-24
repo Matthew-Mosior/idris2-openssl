@@ -8,6 +8,9 @@ depends    = base
            , cptr
            , ref1
            , elin
+           , async
+           , async-posix
+           , posix
 modules    = Crypto.OpenSSL
            , Crypto.OpenSSL.Digest
            , Crypto.OpenSSL.MAC
@@ -26,6 +29,7 @@ modules    = Crypto.OpenSSL
            , System.OpenSSL.Error
            , System.OpenSSL.Scope
            , System.OpenSSL.TLS
+           , System.OpenSSL.TLS.Async
            , System.OpenSSL.Prim
            , System.OpenSSL.Provider
 prebuild   = "make -C support"

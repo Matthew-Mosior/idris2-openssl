@@ -7,6 +7,7 @@ import Data.C.Deref
 import Data.C.SizeOf
 import Data.Linear.Ref1
 import System
+import AsyncChecks
 
 %default covering
 
@@ -520,7 +521,7 @@ phase5TLSChecks = do
 main : IO ()
 main = do
   check "initialization" (isSuccess !(initialize))
-  check "ABI version" (!(abiVersion) == 7)
+  check "ABI version" (!(abiVersion) == 8)
   putStrLn !(version)
   check "default provider" (isSuccess !(probeProvider "default"))
   check "invalid provider" (not (isSuccess !(probeProvider "")))
@@ -616,4 +617,5 @@ main = do
   check "PKCS8 clear and encrypted round trip" !(runIO phase4EncodingChecks)
   check "X509 explicit trust and identity" !(runIO phase4CertificateChecks)
   check "TLS verified handshake, transport and shutdown" !(phase5TLSChecks)
+  asyncChecks
   putStrLn "OpenSSL Idris2 smoke tests passed"

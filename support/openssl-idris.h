@@ -110,4 +110,11 @@ void *idris_openssl_tls_info(void *, int, void *, uint64_t);
 void *idris_openssl_tls_peer_cert(void *, int, void *, uint64_t);
 void *idris_openssl_tls_verify_code(void *);
 void *idris_openssl_tls_feed_at(void *, const void *, uint64_t, uint64_t, uint64_t);
+/* Connected stream socket driver. */
+void *idris_openssl_socket_new(void *, int, const char *, int);
+void *idris_openssl_socket_submit(void *, int, const void *, uint64_t);
+void *idris_openssl_socket_take(void *, int, void *, uint64_t);
+void *idris_openssl_socket_info(void *, int, void *, uint64_t);
+void idris_openssl_socket_abort(void *);
+void idris_openssl_socket_free(void *);
 #endif

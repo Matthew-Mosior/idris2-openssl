@@ -41,6 +41,7 @@ data OpenSSLError
   | SecureHeapProtectionUnavailable
   | NativeError Bits64
   | NativeErrorStack (List NativeErrorFrame) Bool
+  | SocketFailure Bits32
   | ResourceClosed
   | CleanupFailure OpenSSLError OpenSSLError
 
@@ -53,6 +54,7 @@ Show OpenSSLError where
   show UnreportedFailure = "OpenSSL failed without an error code"
   show SecureHeapProtectionUnavailable =
     "Secure heap initialized without full memory mapping protection"
+  show (SocketFailure n) = "Socket error " ++ show n
   show ResourceClosed = "OpenSSL resource is closed"
   show (CleanupFailure e c) = show e ++ "; cleanup: " ++ show c
   show (NativeErrorStack cs incomplete) =
@@ -68,6 +70,7 @@ fromStatus 0 = Right ()
 fromStatus 1 = Left InvalidArgument
 fromStatus 2 = Left UnreportedFailure
 fromStatus 3 = Left SecureHeapProtectionUnavailable
+fromStatus 18446744073709551614 = Left ResourceClosed
 fromStatus c = Left (NativeError (c - 3))
 
 ||| Resolves the captured reason code without reading the error queue.
@@ -106,16 +109,19 @@ export
 resultStatus : AnyPtr -> F1 World (Either OpenSSLError ())
 resultStatus p t =
   let rc # t := ffi (prim__resultStatus p) t
-   in case fromStatus rc of
-        Left (NativeError c) =>
-          let n # t := ffi (prim__resultCount p) t
-              truncated # t := ffi (prim__resultIncomplete p) t
-              cs # t := readFrames (cast n) 0 p t
-           in case cs of
-                [] => Left (NativeErrorStack
-                           [MkNativeErrorFrame c "" 0 "" "" 0] True) # t
-                _ => Left (NativeErrorStack cs (truncated /= 0)) # t
-        v => v # t
+   in if rc == 18446744073709551615
+        then let n # t := ffi (prim__resultNumber p) t
+              in Left (SocketFailure (cast n)) # t
+        else case fromStatus rc of
+          Left (NativeError c) =>
+            let n # t := ffi (prim__resultCount p) t
+                truncated # t := ffi (prim__resultIncomplete p) t
+                cs # t := readFrames (cast n) 0 p t
+             in case cs of
+                  [] => Left (NativeErrorStack
+                             [MkNativeErrorFrame c "" 0 "" "" 0] True) # t
+                  _ => Left (NativeErrorStack cs (truncated /= 0)) # t
+          v => v # t
 
 ||| Consume a result wrapper that does not contain an owned resource.
 |||
