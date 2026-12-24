@@ -27,7 +27,7 @@ An alternative installation can be specified using `OPENSSL_PREFIX` or
 pack build
 ```
 
-The native library is built in `support/`. The installation hook copies it
+The native library is built-in `support/`. The installation hook copies it
 into the installed Idris2 package. The test package also copies it into its
 Chez executable application directory.
 
