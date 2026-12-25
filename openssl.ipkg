@@ -1,7 +1,8 @@
 package openssl
+
 authors    = "Matthew Mosior"
 brief      = "Idris2 bindings to OpenSSL"
-license    = "BSD-3-Clause"
+license    = "BSD-3 Clause"
 version    = 0.1.0
 sourcedir  = "src"
 depends    = base
