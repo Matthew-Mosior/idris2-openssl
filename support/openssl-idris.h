@@ -115,6 +115,7 @@ void *idris_openssl_socket_new(void *, int, const char *, int);
 void *idris_openssl_socket_submit(void *, int, const void *, uint64_t);
 void *idris_openssl_socket_take(void *, int, void *, uint64_t);
 void *idris_openssl_socket_info(void *, int, void *, uint64_t);
+void idris_openssl_socket_retire_read(void *);
 void idris_openssl_socket_abort(void *);
 void idris_openssl_socket_free(void *);
 #endif

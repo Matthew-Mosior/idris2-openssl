@@ -91,14 +91,23 @@ closeSocket c@(MkAsyncTLS r gate idle) = do
   if empty then pure () else awaitOnce idle
   lift1 (\t => let _ # t := releaseResource r releaseSocket t in () # t)
 
+||| Retire a read after its canceled poll registration has been removed.
+||| The native driver rejects further application I/O after retirement.
+|||
+retireReadRaw : AsyncTLS role -> Async e es ()
+retireReadRaw c = lift1 $ \t =>
+  let _ # t := withSocketPtr c (\p, t =>
+        let () # t := ffi (prim__socketRetireRead p) t in Right () # t) t
+   in () # t
+
 ||| Submit one request. Mask submission and result collection, but allow
-||| cancellation during the readiness wait. Any unsuccessful wait aborts
-||| the connection rather than abandoning an uncertain native operation.
+||| cancellation during the readiness wait. Errors and ordinary cancellation
+||| abort the connection. A terminal read may instead retire application I/O.
 |||
 request : PollH e => Has Errno es => Has OpenSSLError es
-       => AsyncTLS role -> Int -> (AnyPtr -> AnyPtr) -> Bits64
+       => AsyncTLS role -> Bool -> Int -> (AnyPtr -> AnyPtr) -> Bits64
        -> Async e es Bits64
-request c kind ptr len = withLease c $ uncancelable $ \restore => do
+request c retire kind ptr len = withLease c $ uncancelable $ \restore => do
   fd <- eliftEither $ withSocketPtr c $ \p =>
     numberResult (prim__socketSubmit p kind (ptr p) len)
   guaranteeCase
@@ -109,7 +118,8 @@ request c kind ptr len = withLease c $ uncancelable $ \restore => do
           else throw UnreportedFailure)
     (\case
       Succeeded _ => pure ()
-      _ => abortRaw c)
+      Canceled => if retire then retireReadRaw c else abortRaw c
+      Error _ => abortRaw c)
 
 ||| Scope a connected socket driver and complete authentication before
 ||| invoking the callback. The socket is duplicated, then exclusively used
@@ -132,7 +142,7 @@ withSocket ctx kind name fd use =
                     idle # t := once1 t
                  in Right (MkAsyncTLS res gate idle) # t)
       (\c => do
-        _ <- request c 0 id 0
+        _ <- request c False 0 id 0
         use c)
       closeSocket
 
@@ -165,7 +175,23 @@ readAsyncTLS : {n : Nat} -> PollH e => Has Errno es => Has OpenSSLError es
 readAsyncTLS c out cap =
   if n > 4294967295 || cap == 0 || cap > cast n || cap > 16384
     then throw InvalidArgument
-    else request c 1 (const (unsafeUnwrap out)) cap
+    else request c False 1 (const (unsafeUnwrap out)) cap
+
+||| Read for a protocol driver whose reader is canceled only at scope exit.
+||| Cancellation permanently retires application I/O instead of immediately
+||| aborting TLS, so the owner may attempt shutdownAsyncTLS after joining
+||| all I/O fibers. Unread data can be discarded, and unsafe SSL retry states
+||| abort the socket. Never use this to cancel a read and then resume I/O.
+|||
+export
+readAsyncTLSUntilShutdown : {n : Nat} -> PollH e => Has Errno es
+                        => Has OpenSSLError es
+                        => AsyncTLS role -> CArrayS World n Bits8 -> Bits64
+                        -> Async e es Bits64
+readAsyncTLSUntilShutdown c out cap =
+  if n > 4294967295 || cap == 0 || cap > cast n || cap > 16384
+    then throw InvalidArgument
+    else request c True 1 (const (unsafeUnwrap out)) cap
 
 ||| Accept up to 16 KiB of plaintext into TLS, using owned retry storage.
 ||| Completion means TLS accepted the bytes, not peer delivery.
@@ -178,7 +204,7 @@ writeAsyncTLS : {n : Nat} -> PollH e => Has Errno es => Has OpenSSLError es
 writeAsyncTLS c src len =
   if n > 4294967295 || len == 0 || len > cast n || len > 16384
     then throw InvalidArgument
-    else request c 2 (const (unsafeUnwrap src)) len
+    else request c False 2 (const (unsafeUnwrap src)) len
 
 ||| Complete the two-way TLS close alert exchange and flush its output.
 ||| Both application I/O fibers must have completed before this operation.
@@ -186,7 +212,7 @@ writeAsyncTLS c src len =
 export
 shutdownAsyncTLS : PollH e => Has Errno es => Has OpenSSLError es
                 => AsyncTLS role -> Async e es ()
-shutdownAsyncTLS c = ignore (request c 3 id 0)
+shutdownAsyncTLS c = ignore (request c False 3 id 0)
 
 ||| Retrieve negotiated protocol version, cipher suite or ALPN bytes.
 |||

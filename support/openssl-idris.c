@@ -2145,7 +2145,7 @@ typedef struct {
     int fd, wake[2], notice[2][2];
     pthread_t thread;
     pthread_mutex_t lock;
-    int stop, terminal, eof, terminal_errno;
+    int stop, terminal, eof, terminal_errno, read_retired;
     socket_request rx, tx;
     unsigned char out[TLS_RECORD_CAP];
     size_t out_off, out_len;
@@ -2463,7 +2463,7 @@ void *idris_openssl_socket_submit(void *p, int kind, const void *data,
               s->rx.kind != SOCKET_READ) ||
              (kind == SOCKET_HANDSHAKE && s->tls->phase != TLS_HANDSHAKE) ||
              ((kind == SOCKET_READ || kind == SOCKET_WRITE) &&
-              s->tls->phase != TLS_OPEN) ||
+              (s->read_retired || s->tls->phase != TLS_OPEN)) ||
              (kind == SOCKET_SHUTDOWN &&
               (s->tx.state || (s->tls->phase != TLS_OPEN &&
                                s->tls->phase != TLS_CLOSING)))) r->status = 1;
@@ -2515,6 +2515,30 @@ void *idris_openssl_socket_info(void *p, int field, void *out, uint64_t cap) {
     } else r = idris_openssl_tls_info(s->tls, field, out, cap);
     pthread_mutex_unlock(&s->lock);
     return r;
+}
+
+/* Terminal application read retirement. Only shutdown is allowed after
+ * this operation. A read waiting to write must not be replaced by shutdown.
+ * In that case abort rather than risk violating SSL retry requirements. */
+void idris_openssl_socket_retire_read(void *p) {
+    tls_socket *s = p;
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    socket_request *q = &s->rx;
+    s->read_retired = 1;
+    if (q->state && (q->kind != SOCKET_READ ||
+                     (q->state == 1 && q->want == SSL_ERROR_WANT_WRITE))) {
+        s->stop = 1;
+    } else if (q->state) {
+        idris_openssl_result_free(q->result);
+        q->result = NULL;
+        OPENSSL_cleanse(q->data, sizeof q->data);
+        q->state = 0;
+        q->want = 0;
+        socket_clear_signal(s->notice[0][0]);
+    }
+    socket_signal(s->wake[1]);
+    pthread_mutex_unlock(&s->lock);
 }
 
 void idris_openssl_socket_abort(void *p) {

@@ -609,6 +609,12 @@ export
 %foreign "C:idris_openssl_socket_info, openssl-idris"
 prim__socketInfo : AnyPtr -> Int -> AnyPtr -> Bits64 -> PrimIO AnyPtr
 
+||| Retire an application read before terminal TLS shutdown.
+|||
+export
+%foreign "C:idris_openssl_socket_retire_read, openssl-idris"
+prim__socketRetireRead : AnyPtr -> PrimIO ()
+
 ||| Request termination of the socket driver.
 |||
 export

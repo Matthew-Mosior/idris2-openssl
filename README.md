@@ -1188,3 +1188,14 @@ resource management guarantees provided by the high-level API.
 make -C support test-c
 pack test openssl
 ```
+
+
+### Terminal asynchronous TLS read retirement
+
+Protocol drivers that cancel their permanent input fiber only when leaving
+the driver scope can use `readAsyncTLSUntilShutdown`. Cancellation retires
+application I/O and discards any uncollected input, enabling a subsequent
+`shutdownAsyncTLS` after all I/O fibers have joined. If an SSL read requires
+a write retry, the socket is aborted instead. Ordinary `readAsyncTLS`
+retains its original abort-on-cancellation behavior. Never use terminal
+read retirement to interrupt a read and then resume application I/O.

@@ -5,6 +5,7 @@ import Fixtures
 import Data.C.Array
 import Data.Vect
 import Data.Linear.Ref1
+import Data.Linear.Deferred
 import IO.Async
 import IO.Async.Socket
 import IO.Async.Loop.Posix
@@ -196,6 +197,42 @@ closeRoundTrip client server =
       pure ())
     close'
 
+||| Retire a suspended application read, then finish the TLS close exchange.
+||| The peer does not initiate shutdown until the canceled read has retired.
+|||
+retireRoundTrip : TLSContext TLSClient -> TLSContext TLSServer -> TestAsync ()
+retireRoundTrip client server = do
+  retired <- lift1 deferred1
+  bracket (socketnb AF_INET SOCK_STREAM)
+    (\listener => do
+      bind listener (IP4 [127, 0, 0, 1] 0)
+      listen listener 8
+      addr <- getsockname listener
+      _ <- duplexTLS
+        (bracket (acceptnb listener)
+          (\peer => withAsyncServer server peer $ \tls =>
+            await retired >> shutdownAsyncTLS tls)
+          close')
+        (bracket (socketnb AF_INET SOCK_STREAM)
+          (\sock => do
+            connectnb sock addr
+            withAsyncClient client sock (PeerDNS "tls.example.test") $ \tls =>
+              bracket (the (TestAsync (CArrayS World 13 Bits8)) (allocTest 13))
+                (\buf => do
+                  bracket (start (the (TestAsync Bits64)
+                    (readAsyncTLSUntilShutdown tls buf 13)))
+                    (\f => sleep 20.ms >> cancel f) cancel
+                  rc <- attempt (the (TestAsync Bits64) (readAsyncTLS tls buf 13))
+                  case rc of
+                    Left (Here InvalidArgument) => pure ()
+                    _ => throw UnreportedFailure
+                  lift1 (putDeferred1 retired ())
+                  shutdownAsyncTLS tls)
+                (lift1 . frees1))
+          close')
+      pure ())
+    close'
+
 ||| Run the concurrent socket smoke tests using the POSIX event loop.
 |||
 export
@@ -209,6 +246,7 @@ asyncChecks = simpleApp $ do
           roundTrip client server
           cancelRoundTrip client server
           closeRoundTrip client server
+          retireRoundTrip client server
   case result of
     Right () => pure ()
     Left (Here e) => liftIO (putStrLn ("FAILED: asynchronous TLS: " ++ show e) >> exitFailure)
