@@ -208,6 +208,9 @@ writeAsyncTLS c src len =
 
 ||| Complete the two-way TLS close alert exchange and flush its output.
 ||| Both application I/O fibers must have completed before this operation.
+||| After terminal read retirement, authenticated in-flight plaintext is
+||| discarded while waiting for the peer close alert. Bound the shutdown.
+||| Ordinary shutdown without terminal read retirement is unchanged.
 |||
 export
 shutdownAsyncTLS : PollH e => Has Errno es => Has OpenSSLError es

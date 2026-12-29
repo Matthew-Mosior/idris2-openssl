@@ -4,6 +4,7 @@ import Crypto.OpenSSL
 import Fixtures
 import Data.C.Array
 import Data.Vect
+import Data.List
 import Data.Linear.Ref1
 import Data.Linear.Deferred
 import IO.Async
@@ -198,11 +199,13 @@ closeRoundTrip client server =
     close'
 
 ||| Retire a suspended application read, then finish the TLS close exchange.
+||| Late authenticated data arrives after retirement and must be discarded.
 ||| The peer does not initiate shutdown until the canceled read has retired.
 |||
 retireRoundTrip : TLSContext TLSClient -> TLSContext TLSServer -> TestAsync ()
 retireRoundTrip client server = do
   retired <- lift1 deferred1
+  written <- lift1 deferred1
   bracket (socketnb AF_INET SOCK_STREAM)
     (\listener => do
       bind listener (IP4 [127, 0, 0, 1] 0)
@@ -210,8 +213,16 @@ retireRoundTrip client server = do
       addr <- getsockname listener
       _ <- duplexTLS
         (bracket (acceptnb listener)
-          (\peer => withAsyncServer server peer $ \tls =>
-            await retired >> shutdownAsyncTLS tls)
+          (\peer => withAsyncServer server peer $ \tls => do
+            await retired
+            bracket (the (TestAsync (CArrayS World 13 Bits8)) (allocTest 13))
+              (\buf => do
+                lift1 (writeList (Data.List.replicate 13 7) buf)
+                sent <- writeAsyncTLS tls buf 13
+                ensure (sent == 13)
+                lift1 (putDeferred1 written ())
+                shutdownAsyncTLS tls)
+              (lift1 . frees1))
           close')
         (bracket (socketnb AF_INET SOCK_STREAM)
           (\sock => do
@@ -227,6 +238,7 @@ retireRoundTrip client server = do
                     Left (Here InvalidArgument) => pure ()
                     _ => throw UnreportedFailure
                   lift1 (putDeferred1 retired ())
+                  await written
                   shutdownAsyncTLS tls)
                 (lift1 . frees1))
           close')

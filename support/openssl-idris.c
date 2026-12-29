@@ -2145,7 +2145,7 @@ typedef struct {
     int fd, wake[2], notice[2][2];
     pthread_t thread;
     pthread_mutex_t lock;
-    int stop, terminal, eof, terminal_errno, read_retired;
+    int stop, terminal, eof, terminal_errno, read_retired, shutdown_draining;
     socket_request rx, tx;
     unsigned char out[TLS_RECORD_CAP];
     size_t out_off, out_len;
@@ -2241,6 +2241,49 @@ static int socket_out_pending(const tls_socket *s) {
     return s->out_off < s->out_len || BIO_ctrl_pending(s->tls->transport) > 0;
 }
 
+/* Once the terminal reader has retired and our close alert is sent,
+ * the peer can still have authenticated application records in flight.
+ * SSL_shutdown alone rejects such records. Read them into the owned
+ * request buffer, scrub immediately, and require the peer close alert.
+ * WANT retries retain the same buffer and length. Errors remain fatal. */
+static void socket_shutdown_drain(tls_socket *s, socket_request *q,
+                                  int *progress) {
+    allocation_result *r = new_result();
+    if (!r) {
+        socket_finish(s, q, NULL);
+        socket_fail(s, 0);
+        return;
+    }
+    size_t before = BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl));
+    size_t n = 0;
+    ERR_clear_error();
+    int rc = SSL_read_ex(s->tls->ssl, q->data, sizeof q->data, &n);
+    if (rc == 1 && n > 0 && n <= sizeof q->data) {
+        OPENSSL_cleanse(q->data, sizeof q->data);
+        idris_openssl_result_free(r);
+        q->want = 0;
+        *progress = 1;
+        return;
+    }
+    int e = rc == 1 ? SSL_ERROR_SSL : SSL_get_error(s->tls->ssl, rc);
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+        q->want = e;
+        if (BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl)) < before) *progress = 1;
+        idris_openssl_result_free(r);
+    } else if (e == SSL_ERROR_ZERO_RETURN) {
+        OPENSSL_cleanse(q->data, sizeof q->data);
+        idris_openssl_result_free(r);
+        s->tls->phase = TLS_CLOSED;
+        *progress = 1;
+    } else {
+        capture(r);
+        s->tls->phase = TLS_FAILED;
+        socket_finish(s, q, r);
+        socket_fail(s, 0);
+    }
+    ERR_clear_error();
+}
+
 /* Handshake and shutdown exclusively own the SSL state machine. Complete
  * shutdown only after the local close alert has left our output buffers. */
 static void socket_control(tls_socket *s, int *progress) {
@@ -2252,6 +2295,10 @@ static void socket_control(tls_socket *s, int *progress) {
         }
         return;
     }
+    if (q->kind == SOCKET_SHUTDOWN && s->shutdown_draining) {
+        socket_shutdown_drain(s, q, progress);
+        return;
+    }
     size_t before = BIO_ctrl_pending(SSL_get_rbio(s->tls->ssl));
     allocation_result *r = q->kind == SOCKET_HANDSHAKE
         ? idris_openssl_tls_handshake(s->tls)
@@ -2259,6 +2306,11 @@ static void socket_control(tls_socket *s, int *progress) {
     if (!r || r->status) {
         socket_finish(s, q, r);
         socket_fail(s, 0);
+    } else if (q->kind == SOCKET_SHUTDOWN && s->read_retired &&
+               r->number == TLS_CLOSE_SENT) {
+        s->shutdown_draining = 1;
+        idris_openssl_result_free(r);
+        *progress = 1;
     } else if (r->number == TLS_WANT_READ || r->number == TLS_WANT_WRITE ||
                r->number == TLS_CLOSE_SENT || r->number == TLS_PEER_CLOSED ||
                (q->kind == SOCKET_SHUTDOWN && socket_out_pending(s))) {

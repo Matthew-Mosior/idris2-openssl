@@ -1172,6 +1172,9 @@ application I/O and discards any uncollected input, enabling a subsequent
 a write retry, the socket is aborted instead. Ordinary `readAsyncTLS`
 retains its original abort-on-cancellation behavior. Never use terminal
 read retirement to interrupt a read and then resume application I/O.
+After terminal retirement, shutdown reads and scrubs remaining authenticated
+application records until the peer close alert arrives. Use a caller-owned
+shutdown deadline. Truncation and other TLS errors remain failures.
 
 ### Limitations
 
